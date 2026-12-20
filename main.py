@@ -1141,18 +1141,11 @@ def forward_customer_message(m, u):
         print("העתקת הודעה נכשלה:", e)
 
 
-def home_markup():
-    """תפריט ראשי בכפתורים מתחת להודעה: המוצרים + קיצורים."""
+def home_markup(more_from=None):
+    """כפתורי קיצור מתחת לכרטיסי המוצרים (+ 'עוד מוצרים' אם יש)."""
     m = types.InlineKeyboardMarkup()
-    pids = list(DATA["products"].keys())
-    for pid in pids[:8]:
-        p = DATA["products"][pid]
-        if p.get("stock") is not None and p["stock"] <= 0:
-            m.add(btn(f"❌ {p['name']} — אזל", "noop"))
-        else:
-            m.add(btn(f"🌿 {p['name']} — {price_label(p)}", f"add_{pid}"))
-    if len(pids) > 8:
-        m.add(btn("🌱 עוד מוצרים…", "menu_products"))
+    if more_from is not None:
+        m.add(btn("➡️ עוד מוצרים", f"cat_0_{more_from}"))
     by_id = {x["id"]: x for x in DATA["menu"]}
 
     def b(mid):
@@ -1167,11 +1160,21 @@ def home_markup():
 
 
 def send_home(uid, text, keyboard=True):
-    head = (text + "\n\n") if text else ""
+    """ברכה, מתחתיה כרטיס לכל מוצר (תמונה + שם + מחיר + הוסף לעגלה), ואז קיצורים."""
+    head = text or ""
     if not is_open():
-        head += "🔒 העסק סגור כרגע להזמנות — אפשר להסתכל ולחזור בקרוב.\n\n"
-    safe_send(uid, head + "👇 לחצו על מוצר כדי להוסיף אותו לעגלה, או בחרו אפשרות:",
-              reply_markup=home_markup(), parse_mode="HTML")
+        head += ("\n\n" if head else "") + "🔒 העסק סגור כרגע להזמנות — אפשר להסתכל ולחזור בקרוב."
+    if head:
+        safe_send(uid, head, parse_mode="HTML")
+    pids = list(DATA["products"].keys())
+    for pid in pids[:PAGE]:
+        send_product_card(uid, pid)
+    more = PAGE if len(pids) > PAGE else None
+    if not pids:
+        label = "המוצרים יעלו כאן בקרוב 🌱"
+    else:
+        label = "👆 לחצו ➕ על מוצר כדי להוסיף לעגלה"
+    safe_send(uid, label, reply_markup=home_markup(more), parse_mode="HTML")
     if keyboard:
         safe_send(uid, "⌨️ התפריט המהיר זמין גם בכפתורים למטה.", reply_markup=main_menu())
 
