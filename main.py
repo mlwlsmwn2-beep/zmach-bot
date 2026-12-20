@@ -5,7 +5,11 @@ import json
 import time
 import html
 import signal
+import hashlib
+import hmac
+import secrets
 import threading
+import urllib.parse
 from collections import Counter
 from datetime import datetime, timedelta, tzinfo
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -171,8 +175,11 @@ def default_data():
         "next_product_num": 5,
         "next_courier_num": 1,
         "settings": {"open": True, "closed_msg": DEFAULT_CLOSED_MSG, "low_stock": 3, "eta_msg": DEFAULT_ETA_MSG,
-                     "first_gift": "צמח מיני במתנה 🌱", "referral_amount": 50},
-        "meta": {"saved_at": 0, "backup_msg_id": None, "last_backup": 0, "last_daily": ""},
+                     "first_gift": "צמח מיני במתנה 🌱", "referral_amount": 50, "panel_pw": None},
+        "chats": {},
+        "chat_meta": {},
+        "sessions": {},
+        "meta": {"saved_at": 0, "backup_msg_id": None, "last_backup": 0, "last_daily": "", "chat_seq": 0},
     }
 
 
@@ -501,7 +508,8 @@ BTN_PRODUCTS = "🛍️ מוצרים"
 BTN_COURIERS = "🚚 שליחים"
 BTN_MENU = "🍽️ תפריט לקוחות"
 BTN_PENDING = "⏳ ממתינים לאימות"
-ADMIN_BUTTONS = [BTN_DASH, BTN_CUSTOMERS, BTN_ORDERS, BTN_PRODUCTS, BTN_COURIERS, BTN_MENU, BTN_PENDING]
+BTN_CHATS = "💬 צ'אטים (אפליקציה)"
+ADMIN_BUTTONS = [BTN_DASH, BTN_CUSTOMERS, BTN_ORDERS, BTN_PRODUCTS, BTN_COURIERS, BTN_MENU, BTN_PENDING, BTN_CHATS]
 
 
 def admin_menu():
@@ -509,7 +517,7 @@ def admin_menu():
     markup.add(types.KeyboardButton(BTN_DASH), types.KeyboardButton(BTN_CUSTOMERS))
     markup.add(types.KeyboardButton(BTN_ORDERS), types.KeyboardButton(BTN_PRODUCTS))
     markup.add(types.KeyboardButton(BTN_COURIERS), types.KeyboardButton(BTN_MENU))
-    markup.add(types.KeyboardButton(BTN_PENDING))
+    markup.add(types.KeyboardButton(BTN_PENDING), types.KeyboardButton(BTN_CHATS))
     return markup
 
 
@@ -1122,7 +1130,41 @@ def start_rep(uid):
     safe_send(uid, "💬 אפשר לכתוב כאן את ההודעה שלכם — היא תגיע ישירות לנציג, ונחזור אליכם בהקדם 🙋")
 
 
+CHAT_KEEP = 120
+KIND_LABEL = {"photo": "📷 תמונה", "voice": "🎤 הודעה קולית", "sticker": "🏷️ סטיקר", "document": "📎 קובץ",
+              "video": "🎬 וידאו", "audio": "🎵 אודיו", "video_note": "🎬 וידאו", "location": "📍 מיקום",
+              "contact": "👤 איש קשר"}
+
+
+def chat_log(uid, direction, kind="text", text="", fid=None):
+    """שומר הודעה בהיסטוריית הצ'אט של הלקוח (לאפליקציית הצ'אטים)."""
+    try:
+        with LOCK:
+            DATA["meta"]["chat_seq"] = DATA["meta"].get("chat_seq", 0) + 1
+            lst = DATA["chats"].setdefault(str(uid), [])
+            lst.append({"i": DATA["meta"]["chat_seq"], "ts": time.time(), "d": direction, "k": kind,
+                        "x": (text or "")[:1500], "f": fid})
+            if len(lst) > CHAT_KEEP:
+                del lst[:len(lst) - CHAT_KEEP]
+            save_data()
+    except Exception as e:
+        print("שמירת הודעת צ'אט נכשלה:", e)
+
+
+def msg_fields(m):
+    kind = getattr(m, "content_type", "text") or "text"
+    text = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+    fid = None
+    try:
+        if kind == "photo":
+            fid = m.photo[-1].file_id
+    except Exception:
+        fid = None
+    return kind, text, fid
+
+
 def forward_customer_message(m, u):
+    chat_log(u["id"], "c", *msg_fields(m))
     header = (f"💬 <b>{esc(user_name(u))}</b>" + (f" (@{esc(u['username'])})" if u.get("username") else "") +
               f"\n🆔 <code>{u['id']}</code>")
 
@@ -1594,6 +1636,21 @@ def handle_admin_state(m):
     tmp = admin_state["tmp"]
     cid = m.chat.id
 
+    if st == "set_pw":
+        try:
+            bot.delete_message(cid, m.message_id)
+        except Exception:
+            pass
+        if len(text) < 6:
+            safe_send(cid, "הסיסמה קצרה מדי, צריך לפחות 6 תווים. נסה שוב (או /cancel):")
+            return
+        set_panel_password(text)
+        admin_state["state"] = None
+        safe_send(cid, "✅ הסיסמה נקבעה (ההודעה עם הסיסמה נמחקה).\n"
+                       "במכשיר נוסף: פתח את הקישור שמופיע ב'💬 צ'אטים' והכנס את הסיסמה.",
+                  reply_markup=admin_menu())
+        return
+
     if st.startswith("editname:"):
         pid = st.split(":", 1)[1]
         if pid in DATA["products"]:
@@ -1718,6 +1775,7 @@ def handle_admin_state(m):
 def relay_admin_to_customer(m, uid):
     try:
         bot.copy_message(uid, m.chat.id, m.message_id)
+        chat_log(uid, "a", *msg_fields(m))
         bot.send_message(m.chat.id, "נשלח ללקוח ✅")
     except Exception as e:
         print("שליחה ללקוח נכשלה:", e)
@@ -1782,6 +1840,8 @@ def route_admin(m):
         show_menu_admin(chat_id)
     elif text in (BTN_PENDING, "/pending"):
         show_pending(chat_id)
+    elif text in (BTN_CHATS, "/app"):
+        open_app_message(chat_id)
     elif text == "/backup":
         ok = do_backup(force=True)
         safe_send(chat_id, "💾 הגיבוי עודכן ✅" if ok else "הגיבוי נכשל, נסה שוב.")
@@ -2129,6 +2189,19 @@ def on_callback(call):
                         pass
             return
 
+        if data == "app_pw":
+            answer(call)
+            admin_state["state"] = "set_pw"
+            safe_send(chat_id, "🔑 שלח עכשיו את הסיסמה החדשה לאפליקציה (לפחות 6 תווים).\n"
+                               "ההודעה תימחק מיד. /cancel לביטול.")
+            return
+        if data == "app_out":
+            answer(call, "כל המכשירים נותקו ✅", True)
+            with LOCK:
+                DATA["sessions"].clear()
+                save_data()
+            return
+
         if data.startswith("chat_"):
             uid = int(data[5:])
             u = get_user(uid)
@@ -2327,27 +2400,551 @@ def on_callback(call):
 
 
 # =====================================================================
-#  שרת בריאות (כדי ש-Render ידע שהשירות חי)
+#  אפליקציית צ'אטים (Mini App בתוך טלגרם) + שרת בריאות
 # =====================================================================
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+APP_URL = (os.environ.get("APP_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "https://zmach-bot-1.onrender.com").rstrip("/")
+SESSION_SECONDS = 30 * 86400
+_login_fails = {}   # ip -> [מספר כישלונות, חסום עד]
+
+
+def _hash_pw(pw, salt_hex):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(salt_hex), 120000).hex()
+
+
+def set_panel_password(pw):
+    salt = secrets.token_hex(16)
+    with LOCK:
+        DATA["settings"]["panel_pw"] = {"salt": salt, "hash": _hash_pw(pw, salt)}
+        for k in [k for k, v in DATA["sessions"].items() if v.get("kind") == "pw"]:
+            del DATA["sessions"][k]
+        save_data()
+
+
+def check_panel_password(pw):
+    rec = DATA["settings"].get("panel_pw")
+    if not rec or not pw:
+        return False
+    try:
+        return hmac.compare_digest(_hash_pw(pw, rec["salt"]), rec["hash"])
+    except Exception:
+        return False
+
+
+def new_session(kind):
+    tok = secrets.token_urlsafe(32)
+    h = hashlib.sha256(tok.encode()).hexdigest()
+    now = time.time()
+    with LOCK:
+        ss = DATA["sessions"]
+        for k in [k for k, v in ss.items() if v.get("exp", 0) < now]:
+            del ss[k]
+        while len(ss) >= 30:
+            del ss[min(ss, key=lambda k: ss[k].get("exp", 0))]
+        ss[h] = {"exp": now + SESSION_SECONDS, "kind": kind}
+        save_data()
+    return tok
+
+
+def valid_session(tok):
+    if not tok:
+        return False
+    rec = DATA["sessions"].get(hashlib.sha256(tok.encode()).hexdigest())
+    return bool(rec and rec.get("exp", 0) > time.time())
+
+
+def verify_init_data(init):
+    """בודק חתימה של טלגרם ושהמשתמש הוא המנהל."""
+    try:
+        pairs = dict(urllib.parse.parse_qsl(init, keep_blank_values=True))
+        got = pairs.pop("hash", "")
+        check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, got):
+            return False
+        if time.time() - int(pairs.get("auth_date", "0")) > 86400:
+            return False
+        return str(json.loads(pairs.get("user", "{}")).get("id")) == ADMIN_KEY
+    except Exception:
+        return False
+
+
+def _preview(x):
+    if not x:
+        return ""
+    body = x["x"] or KIND_LABEL.get(x["k"], "") or "הודעה"
+    if x["k"] != "text" and x["x"]:
+        body = KIND_LABEL.get(x["k"], "") + " " + x["x"]
+    body = body.replace("\n", " ")[:80]
+    return ("אתה: " if x["d"] == "a" else "") + body
+
+
+def api_chats():
+    out = []
+    with LOCK:
+        for uid, u in DATA["users"].items():
+            msgs = DATA["chats"].get(uid) or []
+            last = msgs[-1] if msgs else None
+            rd = DATA["chat_meta"].get(uid, {}).get("read", 0)
+            out.append({
+                "id": uid, "name": user_name(u), "un": u.get("username", ""), "blocked": bool(u.get("blocked")),
+                "last": _preview(last), "ts": last["ts"] if last else 0,
+                "unread": sum(1 for x in msgs if x["d"] == "c" and x["ts"] > rd),
+            })
+    out.sort(key=lambda c: (-c["ts"], c["name"]))
+    return {"chats": out[:400]}
+
+
+USER_STATUS_LABEL = {"id": "ממתין לתעודה", "selfie": "ממתין לסלפי", "pending": "ממתין לאישור שלך",
+                     "name": "ממלא פרטים", "address": "ממלא פרטים", "phone": "ממלא פרטים",
+                     "active": "מאומת ✅", "rejected": "נדחה ❌"}
+
+
+def api_chat(uid, after):
+    u = get_user(uid)
+    if not u:
+        return None
+    with LOCK:
+        msgs = [x for x in (DATA["chats"].get(str(uid)) or []) if x["i"] > after]
+        DATA["chat_meta"].setdefault(str(uid), {})["read"] = time.time()
+        orders = [o for o in DATA["orders"] if str(o["user_id"]) == str(uid)]
+        done = [o for o in orders if o["status"] == STATUS_DONE]
+        info = {
+            "name": user_name(u), "un": u.get("username", ""), "phone": u.get("phone", ""),
+            "address": u.get("address", ""), "status": USER_STATUS_LABEL.get(u.get("status"), u.get("status", "")),
+            "credit": u.get("credit", 0), "blocked": bool(u.get("blocked")),
+            "orders": len(orders), "done": len(done), "spent": sum(o.get("total", 0) for o in done),
+            "open": ", ".join(f"#{o['id']} ({o['status']})" for o in orders if o["status"] in OPEN_STATUSES),
+            "created": now_str(u.get("created")), "tg": chat_url(u) if u.get("username") else "",
+        }
+    return {"msgs": msgs, "info": info}
+
+
+def api_send(uid, text):
+    u = get_user(uid)
+    if not u:
+        return False, "לקוח לא נמצא"
+    text = (text or "").strip()
+    if not text:
+        return False, "הודעה ריקה"
+    try:
+        bot.send_message(int(uid), text[:3500])
+    except Exception as e:
+        print("שליחה מהאפליקציה נכשלה:", e)
+        return False, "לא הצלחתי לשלוח (אולי הלקוח חסם את הבוט)"
+    chat_log(uid, "a", "text", text[:3500])
+    return True, ""
+
+
+def api_file(fid):
+    if not re.fullmatch(r"[\w\-]{10,250}", fid or ""):
+        return None, None
+    info = bot.get_file(fid)
+    data = bot.download_file(info.file_path)
+    if len(data) > 8 * 1024 * 1024:
+        return None, None
+    path = (info.file_path or "").lower()
+    ctype = "image/png" if path.endswith(".png") else "image/webp" if path.endswith(".webp") else "image/jpeg"
+    return data, ctype
+
+
+class AppHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _reply(self, code, body, ctype="application/json; charset=utf-8", cache="no-store"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
-        self.wfile.write(b"OK")
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code, obj):
+        self._reply(code, json.dumps(obj, ensure_ascii=False))
+
+    def _ip(self):
+        fwd = self.headers.get("X-Forwarded-For", "")
+        return (fwd.split(",")[0].strip() if fwd else self.client_address[0]) or "?"
+
+    def _token(self, q):
+        h = self.headers.get("Authorization", "")
+        if h.startswith("Bearer "):
+            return h[7:].strip()
+        return (q.get("t") or [""])[0]
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 20000:
+            return {}
+        try:
+            d = json.loads(self.rfile.read(n).decode("utf-8"))
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
 
     def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
+        self._reply(200, b"", "text/plain; charset=utf-8")
+
+    def do_GET(self):
+        try:
+            url = urllib.parse.urlparse(self.path)
+            q = urllib.parse.parse_qs(url.query)
+            p = url.path
+            if p in ("/app", "/app/"):
+                self._reply(200, APP_HTML, "text/html; charset=utf-8")
+                return
+            if not p.startswith("/api/"):
+                self._reply(200, b"OK", "text/plain; charset=utf-8")
+                return
+            if not valid_session(self._token(q)):
+                self._json(401, {"error": "נדרשת כניסה"})
+                return
+            if p == "/api/me":
+                self._json(200, {"ok": True})
+            elif p == "/api/chats":
+                self._json(200, api_chats())
+            elif p == "/api/chat":
+                try:
+                    after = int((q.get("after") or ["0"])[0])
+                except ValueError:
+                    after = 0
+                r = api_chat((q.get("uid") or [""])[0], after)
+                self._json(200, r) if r else self._json(404, {"error": "לקוח לא נמצא"})
+            elif p == "/api/file":
+                data, ctype = api_file((q.get("id") or [""])[0])
+                if data:
+                    self._reply(200, data, ctype, cache="private, max-age=86400")
+                else:
+                    self._json(404, {"error": "קובץ לא נמצא"})
+            else:
+                self._json(404, {"error": "לא נמצא"})
+        except Exception as e:
+            print("שגיאת שרת:", repr(e))
+            try:
+                self._json(500, {"error": "שגיאה בשרת"})
+            except Exception:
+                pass
+
+    def do_POST(self):
+        try:
+            url = urllib.parse.urlparse(self.path)
+            q = urllib.parse.parse_qs(url.query)
+            p = url.path
+            body = self._body()
+            if p == "/api/login":
+                ip = self._ip()
+                rec = _login_fails.get(ip, [0, 0])
+                if rec[1] > time.time():
+                    self._json(429, {"error": "יותר מדי ניסיונות. נסה שוב בעוד כמה דקות."})
+                    return
+                if body.get("initData"):
+                    if verify_init_data(str(body["initData"])):
+                        self._json(200, {"token": new_session("tg")})
+                    else:
+                        self._json(401, {"error": "החשבון הזה לא מורשה. אפשר להיכנס עם סיסמה."})
+                    return
+                if not DATA["settings"].get("panel_pw"):
+                    self._json(401, {"error": "עוד לא נקבעה סיסמה. בבוט: צ'אטים ← הגדר סיסמה."})
+                    return
+                if check_panel_password(str(body.get("password", ""))):
+                    _login_fails.pop(ip, None)
+                    self._json(200, {"token": new_session("pw")})
+                else:
+                    rec[0] += 1
+                    if rec[0] >= 5:
+                        rec = [0, time.time() + 300]
+                    _login_fails[ip] = rec
+                    self._json(401, {"error": "סיסמה שגויה"})
+                return
+            if not valid_session(self._token(q)):
+                self._json(401, {"error": "נדרשת כניסה"})
+                return
+            if p == "/api/send":
+                ok, err = api_send(str(body.get("uid", "")), str(body.get("text", "")))
+                self._json(200, {"ok": True}) if ok else self._json(400, {"error": err})
+            elif p == "/api/logout":
+                tok = self._token(q)
+                with LOCK:
+                    DATA["sessions"].pop(hashlib.sha256(tok.encode()).hexdigest(), None)
+                    save_data()
+                self._json(200, {"ok": True})
+            else:
+                self._json(404, {"error": "לא נמצא"})
+        except Exception as e:
+            print("שגיאת שרת:", repr(e))
+            try:
+                self._json(500, {"error": "שגיאה בשרת"})
+            except Exception:
+                pass
 
     def log_message(self, *args):
         pass
 
 
+def open_app_message(chat_id):
+    """הודעת מנהל עם כפתור שפותח את אפליקציית הצ'אטים."""
+    has_pw = bool(DATA["settings"].get("panel_pw"))
+    m = types.InlineKeyboardMarkup()
+    try:
+        m.add(types.InlineKeyboardButton("💬 פתח את הצ'אטים", web_app=types.WebAppInfo(url=APP_URL + "/app")))
+    except Exception:
+        m.add(types.InlineKeyboardButton("💬 פתח את הצ'אטים", url=APP_URL + "/app"))
+    m.row(btn("🔑 הגדר / שנה סיסמה", "app_pw"), btn("🚪 נתק מכשירים", "app_out"))
+    text = ("💬 <b>אפליקציית הצ'אטים</b>\n\n"
+            "לחץ על הכפתור כדי לפתוח: רשימת כל הלקוחות, שיחה כמו בוואטסאפ ופרטי הלקוח.\n\n")
+    if has_pw:
+        text += f"📱 <b>במכשיר אחר</b>: פתח את הקישור והכנס את הסיסמה שקבעת:\n{APP_URL}/app"
+    else:
+        text += "📱 כדי להיכנס גם ממכשיר אחר: לחץ 🔑 והגדר סיסמה."
+    safe_send(chat_id, text, parse_mode="HTML", reply_markup=m, disable_web_page_preview=True)
+
+
+def setup_menu_button():
+    """כפתור התפריט ליד תיבת ההקלדה אצל המנהל פותח ישר את האפליקציה."""
+    try:
+        bot.set_chat_menu_button(int(ADMIN_CHAT_ID),
+                                 types.MenuButtonWebApp("💬 צ'אטים", types.WebAppInfo(url=APP_URL + "/app")))
+    except Exception as e:
+        print("הגדרת כפתור התפריט נכשלה:", e)
+
+
 def run_health_server():
     port = int(os.environ.get("PORT", 10000))
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), AppHandler)
+    server.daemon_threads = True
     server.serve_forever()
+
+
+APP_HTML = r"""<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>צ'אטים</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;font-family:system-ui,-apple-system,"Segoe UI",Arial,sans-serif;background:#111b21;color:#111}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column;background:#fff}
+.hidden{display:none!important}
+.bar{background:#008069;color:#fff;padding:10px 12px;display:flex;align-items:center;gap:10px;min-height:56px}
+.bar h1{font-size:19px;flex:1;font-weight:600}
+.bar .sub{font-size:12px;opacity:.85}
+.ib{background:none;border:0;color:#fff;font-size:22px;padding:6px 8px;border-radius:50%;cursor:pointer}
+.av{width:42px;height:42px;border-radius:50%;background:#dfe5e7;color:#54656f;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex:none}
+#login{align-items:center;justify-content:center;background:#f0f2f5;padding:24px;gap:12px;text-align:center}
+#login .card{background:#fff;border-radius:16px;padding:24px;width:100%;max-width:360px;box-shadow:0 2px 12px #0002;display:flex;flex-direction:column;gap:12px}
+#login h2{color:#008069}
+input,textarea{font:inherit;border:1px solid #d1d7db;border-radius:10px;padding:11px 12px;width:100%;outline:none;background:#fff}
+.btn{background:#008069;color:#fff;border:0;border-radius:10px;padding:12px;font:inherit;font-weight:600;cursor:pointer}
+.btn:disabled{opacity:.5}
+.err{color:#c62828;font-size:14px;min-height:18px}
+.search{padding:8px 10px;background:#fff;border-bottom:1px solid #eee}
+.search input{background:#f0f2f5;border:0;border-radius:20px}
+#ul{flex:1;overflow-y:auto}
+.row{display:flex;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid #f0f2f5;cursor:pointer}
+.row:active{background:#f5f6f6}
+.row .mid{flex:1;min-width:0}
+.row .nm{font-weight:600;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .lm{color:#667781;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.row .end{display:flex;flex-direction:column;align-items:flex-end;gap:5px;font-size:12px;color:#667781}
+.row .end.un{color:#00a884}
+.badge{background:#25d366;color:#fff;border-radius:11px;min-width:22px;height:22px;padding:0 6px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
+.empty{padding:40px 20px;text-align:center;color:#667781}
+#chat{background:#efeae2}
+#info{background:#fff;border-bottom:1px solid #ddd;padding:12px 16px;font-size:14px;line-height:1.7;max-height:45vh;overflow-y:auto}
+#info b{color:#54656f}
+#info a.btn{display:inline-block;margin-top:6px;text-decoration:none;padding:8px 14px;font-size:14px}
+#msgs{flex:1;overflow-y:auto;padding:10px 10px 6px;display:flex;flex-direction:column;gap:3px;background:#efeae2}
+.day{align-self:center;background:#fff;color:#54656f;font-size:12px;padding:4px 12px;border-radius:8px;margin:8px 0;box-shadow:0 1px 1px #0001}
+.b{max-width:82%;padding:6px 9px 4px;border-radius:9px;font-size:15.5px;line-height:1.4;box-shadow:0 1px 1px #0002;word-wrap:break-word;overflow-wrap:anywhere;white-space:pre-wrap}
+.b.c{align-self:flex-start;background:#fff;border-top-right-radius:2px}
+.b.a{align-self:flex-end;background:#d9fdd3;border-top-left-radius:2px}
+.b img{display:block;max-width:100%;max-height:300px;border-radius:6px;margin-bottom:4px}
+.b .tm{display:block;text-align:left;font-size:11px;color:#667781;margin-top:2px}
+.b .lbl{color:#54656f;font-style:italic}
+#comp{background:#f0f2f5;padding:8px;display:flex;gap:8px;align-items:flex-end;padding-bottom:max(8px,env(safe-area-inset-bottom))}
+#comp textarea{border-radius:22px;border:0;max-height:120px;resize:none;height:44px}
+#send{width:46px;height:46px;border-radius:50%;background:#00a884;color:#fff;border:0;font-size:20px;flex:none;cursor:pointer}
+#send:disabled{opacity:.5}
+#toast{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:9px 16px;border-radius:20px;font-size:14px;z-index:9;max-width:90%}
+</style>
+</head>
+<body>
+<div id="login" class="screen hidden">
+  <div class="card">
+    <h2>💬 צ'אטים — הבית של הדרדסים</h2>
+    <div style="color:#667781;font-size:14px">כניסה למנהל</div>
+    <input id="pw" type="password" placeholder="סיסמה" autocomplete="current-password">
+    <button class="btn" id="lbtn">כניסה</button>
+    <div class="err" id="lerr"></div>
+    <div style="color:#667781;font-size:12px">אם עוד לא קבעת סיסמה: בבוט לחץ "💬 צ'אטים" ואז "🔑 הגדר סיסמה".</div>
+  </div>
+</div>
+
+<div id="list" class="screen hidden">
+  <div class="bar"><h1>💬 צ'אטים</h1><button class="ib" id="logout" title="יציאה">🚪</button></div>
+  <div class="search"><input id="q" placeholder="חיפוש לקוח…"></div>
+  <div id="ul"></div>
+</div>
+
+<div id="chat" class="screen hidden">
+  <div class="bar">
+    <button class="ib" id="back">➜</button>
+    <div class="av" id="cav">?</div>
+    <div style="flex:1;min-width:0"><div id="cnm" style="font-weight:600;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div><div class="sub" id="csub"></div></div>
+    <button class="ib" id="ibtn" title="פרטי לקוח">ℹ️</button>
+  </div>
+  <div id="info" class="hidden"></div>
+  <div id="msgs"></div>
+  <div id="comp">
+    <textarea id="ta" rows="1" placeholder="הקלד הודעה…"></textarea>
+    <button id="send">➤</button>
+  </div>
+</div>
+<div id="toast" class="hidden"></div>
+
+<script>
+(function(){
+var tg=window.Telegram&&window.Telegram.WebApp;
+if(tg){try{tg.ready();tg.expand();}catch(e){}}
+function $(id){return document.getElementById(id);}
+function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined&&txt!==null)e.textContent=txt;return e;}
+var token='';try{token=localStorage.getItem('zt')||'';}catch(e){}
+function setTok(t){token=t;try{localStorage.setItem('zt',t);}catch(e){}}
+var pollT=null,cur=null,lastI=0,lastDay='',chats=[];
+function stopPolls(){if(pollT){clearInterval(pollT);pollT=null;}}
+function poll(fn,ms){stopPolls();pollT=setInterval(function(){if(!document.hidden)fn();},ms);}
+function show(id){['login','list','chat'].forEach(function(s){$(s).classList.toggle('hidden',s!==id);});}
+function toast(t){var x=$('toast');x.textContent=t;x.classList.remove('hidden');setTimeout(function(){x.classList.add('hidden');},2600);}
+function api(path,body){
+  var o={headers:{'Authorization':'Bearer '+token}};
+  if(body!==undefined){o.method='POST';o.headers['Content-Type']='application/json';o.body=JSON.stringify(body);}
+  return fetch(path,o).then(function(r){
+    if(r.status===401){showLogin();throw new Error('auth');}
+    return r.json().then(function(j){if(!r.ok)throw new Error(j.error||'שגיאה');return j;});
+  });
+}
+function login(body){
+  return fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});});
+}
+function showLogin(msg){stopPolls();show('login');$('lerr').textContent=msg||'';}
+var TZ='Asia/Jerusalem';
+function hhmm(ts){return new Date(ts*1000).toLocaleTimeString('he-IL',{hour:'2-digit',minute:'2-digit',timeZone:TZ});}
+function dkey(ts){return new Date(ts*1000).toLocaleDateString('en-CA',{timeZone:TZ});}
+function dlabel(ts){var k=dkey(ts),t=dkey(Date.now()/1000),y=dkey(Date.now()/1000-86400);
+  if(k===t)return 'היום';if(k===y)return 'אתמול';return new Date(ts*1000).toLocaleDateString('he-IL',{day:'numeric',month:'long',year:'numeric',timeZone:TZ});}
+function stamp(ts){if(!ts)return '';var k=dkey(ts);if(k===dkey(Date.now()/1000))return hhmm(ts);
+  if(k===dkey(Date.now()/1000-86400))return 'אתמול';return new Date(ts*1000).toLocaleDateString('he-IL',{day:'numeric',month:'numeric',timeZone:TZ});}
+function ini(n){n=(n||'?').trim();return n?n.charAt(0):'?';}
+
+/* ---------- רשימה ---------- */
+function showList(){cur=null;show('list');loadList();poll(loadList,5000);}
+function loadList(){api('/api/chats').then(function(j){chats=j.chats;renderList();}).catch(function(){});}
+function renderList(){
+  var q=$('q').value.trim().toLowerCase(),ul=$('ul');ul.textContent='';
+  var f=chats.filter(function(c){return !q||((c.name||'')+' '+(c.un||'')).toLowerCase().indexOf(q)>-1;});
+  if(!f.length){ul.appendChild(el('div','empty','אין לקוחות להצגה'));return;}
+  f.forEach(function(c){
+    var r=el('div','row'),av=el('div','av',ini(c.name)),mid=el('div','mid'),end=el('div','end'+(c.unread?' un':''));
+    mid.appendChild(el('div','nm',c.name+(c.blocked?' 🚫':'')));
+    mid.appendChild(el('div','lm',c.last||'אין הודעות עדיין'));
+    end.appendChild(el('div','',stamp(c.ts)));
+    if(c.unread)end.appendChild(el('div','badge',String(c.unread)));
+    r.appendChild(av);r.appendChild(mid);r.appendChild(end);
+    r.onclick=function(){openChat(c);};
+    ul.appendChild(r);
+  });
+}
+$('q').oninput=renderList;
+$('logout').onclick=function(){try{api('/api/logout',{});}catch(e){}setTok('');showLogin();};
+
+/* ---------- צ'אט ---------- */
+function openChat(c){
+  cur=c.id;lastI=0;lastDay='';$('msgs').textContent='';$('info').classList.add('hidden');
+  $('cnm').textContent=c.name;$('csub').textContent=c.un?('\u2066@'+c.un+'\u2069'):'';$('cav').textContent=ini(c.name);
+  show('chat');loadChat(true);poll(function(){loadChat(false);},2500);
+}
+function nearBottom(){var m=$('msgs');return m.scrollHeight-m.scrollTop-m.clientHeight<140;}
+function loadChat(first){
+  var id=cur;if(!id)return;
+  api('/api/chat?uid='+encodeURIComponent(id)+'&after='+lastI).then(function(j){
+    if(cur!==id)return;
+    var stick=first||nearBottom(),m=$('msgs');
+    j.msgs.forEach(function(x){addMsg(x);if(x.i>lastI)lastI=x.i;});
+    renderInfo(j.info);
+    if(stick&&j.msgs.length)m.scrollTop=m.scrollHeight;
+    if(first&&!j.msgs.length&&!m.children.length)m.appendChild(el('div','empty','אין הודעות עדיין. כתוב משהו ללקוח 👇'));
+    if(j.msgs.length){var e=m.querySelector('.empty');if(e)e.remove();}
+  }).catch(function(){});
+}
+var KL={photo:'📷 תמונה',voice:'🎤 הודעה קולית',sticker:'🏷️ סטיקר',document:'📎 קובץ',video:'🎬 וידאו',audio:'🎵 אודיו',video_note:'🎬 וידאו',location:'📍 מיקום',contact:'👤 איש קשר'};
+function addMsg(x){
+  var m=$('msgs'),k=dkey(x.ts);
+  if(k!==lastDay){lastDay=k;m.appendChild(el('div','day',dlabel(x.ts)));}
+  var b=el('div','b '+(x.d==='a'?'a':'c'));
+  if(x.k==='photo'&&x.f){var im=document.createElement('img');im.loading='lazy';
+    im.src='/api/file?id='+encodeURIComponent(x.f)+'&t='+encodeURIComponent(token);b.appendChild(im);}
+  else if(x.k!=='text'){b.appendChild(el('div','lbl',KL[x.k]||('['+x.k+']')));}
+  if(x.x)b.appendChild(el('div','',x.x));
+  b.appendChild(el('span','tm',hhmm(x.ts)));
+  m.appendChild(b);
+}
+function renderInfo(i){
+  var d=$('info');if(!i)return;d.textContent='';
+  function line(l,v){if(v===''||v===null||v===undefined)return;var p=el('div');p.appendChild(el('b','',l+': '));p.appendChild(document.createTextNode(String(v)));d.appendChild(p);}
+  line('שם',i.name);line('שם משתמש',i.un?('\u2066@'+i.un+'\u2069'):'');line('טלפון',i.phone);line('כתובת',i.address);
+  line('סטטוס',i.status);line('הזמנות',i.orders+' (נמסרו: '+i.done+')');line('סה"כ רכישות',i.spent+'₪');
+  if(i.credit)line('קרדיט',i.credit+'₪');if(i.open)line('הזמנות פתוחות',i.open);
+  line('הצטרף',i.created);if(i.blocked)line('חסום','כן');
+  if(i.tg){var a=el('a','btn','פתח בטלגרם');a.href=i.tg;a.target='_blank';a.rel='noopener';
+    a.onclick=function(e){if(tg&&tg.openTelegramLink&&i.tg.indexOf('https://t.me/')===0){e.preventDefault();tg.openTelegramLink(i.tg);}};d.appendChild(a);}
+}
+$('ibtn').onclick=function(){$('info').classList.toggle('hidden');};
+$('back').onclick=function(){showList();};
+function sendMsg(){
+  var ta=$('ta'),t=ta.value.trim();if(!t||!cur)return;
+  var btn=$('send');btn.disabled=true;
+  api('/api/send',{uid:cur,text:t}).then(function(){ta.value='';ta.style.height='44px';loadChat(true);})
+    .catch(function(e){if(e.message!=='auth')toast(e.message||'השליחה נכשלה');})
+    .then(function(){btn.disabled=false;});
+}
+$('send').onclick=sendMsg;
+$('ta').oninput=function(){this.style.height='44px';this.style.height=Math.min(this.scrollHeight,120)+'px';};
+$('ta').onkeydown=function(e){if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendMsg();}};
+document.addEventListener('visibilitychange',function(){if(!document.hidden){if(cur)loadChat(false);else if(!$('list').classList.contains('hidden'))loadList();}});
+
+/* ---------- כניסה ---------- */
+function doPw(){
+  var p=$('pw').value;if(!p)return;$('lbtn').disabled=true;$('lerr').textContent='';
+  login({password:p}).then(function(r){
+    if(r.ok){setTok(r.j.token);$('pw').value='';showList();}else{$('lerr').textContent=r.j.error||'שגיאה';}
+  }).catch(function(){$('lerr').textContent='אין חיבור, נסה שוב';}).then(function(){$('lbtn').disabled=false;});
+}
+$('lbtn').onclick=doPw;
+$('pw').onkeydown=function(e){if(e.key==='Enter')doPw();};
+if(tg&&tg.initData){
+  login({initData:tg.initData}).then(function(r){
+    if(r.ok){setTok(r.j.token);showList();}else{showLogin(r.j.error);}
+  }).catch(function(){showLogin('אין חיבור, נסה שוב');});
+}else if(token){
+  api('/api/me').then(function(){showList();}).catch(function(){showLogin();});
+}else{showLogin();}
+})();
+</script>
+</body>
+</html>
+"""
 
 
 # =====================================================================
@@ -2383,6 +2980,7 @@ def run_bot():
 
 if __name__ == "__main__":
     threading.Thread(target=run_health_server, daemon=True).start()
+    setup_menu_button()
     try:
         signal.signal(signal.SIGTERM, _on_term)
     except Exception as e:
