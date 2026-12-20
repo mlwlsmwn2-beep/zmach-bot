@@ -123,13 +123,13 @@ DEFAULT_ETA_MSG = (
 DEFAULT_CLOSED_MSG = "🔒 העסק סגור כרגע ולא מקבל הזמנות חדשות. אפשר לדפדף ולחזור אלינו בקרוב — נשמח לראותכם! 💙"
 
 DEFAULT_PRODUCTS = {
-    "p1": {"name": "פותוס", "price": 45, "category": "עציצי בית", "on_deal": False, "deal_price": None,
+    "p1": {"name": "פותוס", "price": 45, "category": "כללי", "on_deal": False, "deal_price": None,
            "stock": None, "photo": None, "desc": "", "featured": True},
-    "p2": {"name": "מונסטרה", "price": 120, "category": "עציצי בית", "on_deal": False, "deal_price": None,
+    "p2": {"name": "מונסטרה", "price": 120, "category": "כללי", "on_deal": False, "deal_price": None,
            "stock": None, "photo": None, "desc": "", "featured": True},
-    "p3": {"name": "לבנדר", "price": 30, "category": "צמחי גינה", "on_deal": False, "deal_price": None,
+    "p3": {"name": "לבנדר", "price": 30, "category": "כללי", "on_deal": False, "deal_price": None,
            "stock": None, "photo": None, "desc": "", "featured": False},
-    "p4": {"name": "רוזמרין", "price": 25, "category": "צמחי גינה", "on_deal": False, "deal_price": None,
+    "p4": {"name": "רוזמרין", "price": 25, "category": "כללי", "on_deal": False, "deal_price": None,
            "stock": None, "photo": None, "desc": "", "featured": False},
 }
 
@@ -484,7 +484,10 @@ def answer(call, text=None, alert=False):
 #  מקלדות
 # =====================================================================
 def main_menu():
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    try:
+        markup = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    except TypeError:
+        markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
     titles = [m["title"] for m in DATA["menu"]]
     for i in range(0, len(titles), 2):
         markup.add(*[types.KeyboardButton(t) for t in titles[i:i + 2]])
@@ -610,8 +613,7 @@ def cmd_start(m):
         lead_notification(u)
 
     if u["status"] == "active":
-        safe_send(chat_id, f"שלום שוב {esc(user_name(u))}! 💙\nבחרו אפשרות מהתפריט:",
-                  reply_markup=main_menu(), parse_mode="HTML")
+        send_home(chat_id, f"שלום שוב {esc(user_name(u))}! 💙")
         return
 
     if u["status"] in ("id", "rejected"):
@@ -722,6 +724,7 @@ def finish_registration(u):
         f"🎉 מעולה {esc(u['name'])}, סיימנו! עכשיו אפשר להזמין, לדבר עם נציג ועוד.\nבחרו אפשרות מהתפריט:" + gift_line(u),
         reply_markup=main_menu(), parse_mode="HTML",
     )
+    send_home(uid, "", keyboard=False)
     uname = f"@{esc(u['username'])}" if u.get("username") else "אין שם משתמש"
     text = (
         "✅ <b>לקוח חדש אומת ונכנס למערכת</b>\n\n"
@@ -788,50 +791,30 @@ def send_nav(uid):
     safe_send(uid, "מה הלאה? 👇", reply_markup=m)
 
 
-def categories():
-    cats = []
-    for p in DATA["products"].values():
-        c = p.get("category") or "כללי"
-        if c not in cats:
-            cats.append(c)
-    return cats
-
-
 def show_products(uid):
     if not DATA["products"]:
         safe_send(uid, "אין כרגע מוצרים זמינים.")
         return
-    cats = categories()
-    if len(cats) <= 1:
-        show_category(uid, 0, 0)
-        return
-    m = types.InlineKeyboardMarkup()
-    for i, c in enumerate(cats):
-        m.add(btn(f"📂 {c}", f"cat_{i}_0"))
-    safe_send(uid, "בחרו קטגוריה:", reply_markup=m)
+    show_category(uid, 0, 0)
 
 
 def show_category(uid, ci, page):
-    cats = categories()
-    if not cats:
-        safe_send(uid, "אין כרגע מוצרים זמינים.")
-        return
-    ci = max(0, min(ci, len(cats) - 1))
-    pids = [pid for pid, p in DATA["products"].items() if (p.get("category") or "כללי") == cats[ci]]
+    """רשימת כל המוצרים (בלי קטגוריות), 5 בכל עמוד."""
+    pids = list(DATA["products"].keys())
     chunk = pids[page * PAGE:(page + 1) * PAGE]
     if not chunk:
-        safe_send(uid, "אין עוד מוצרים בקטגוריה הזו.")
+        safe_send(uid, "אין עוד מוצרים.")
         return
     for pid in chunk:
         send_product_card(uid, pid)
     m = types.InlineKeyboardMarkup()
     row = []
     if (page + 1) * PAGE < len(pids):
-        row.append(btn("➡️ עוד מוצרים", f"cat_{ci}_{page + 1}"))
+        row.append(btn("➡️ עוד מוצרים", f"cat_0_{page + 1}"))
     row.append(btn("🛒 לעגלה", "cart"))
     m.row(*row)
     shown = min((page + 1) * PAGE, len(pids))
-    safe_send(uid, f"📂 {esc(cats[ci])} • {shown}/{len(pids)}", reply_markup=m, parse_mode="HTML")
+    safe_send(uid, f"🌱 המוצרים שלנו • {shown}/{len(pids)}", reply_markup=m)
 
 
 def show_deals(uid):
@@ -1158,6 +1141,63 @@ def forward_customer_message(m, u):
         print("העתקת הודעה נכשלה:", e)
 
 
+def home_markup():
+    """תפריט ראשי בכפתורים מתחת להודעה: המוצרים + קיצורים."""
+    m = types.InlineKeyboardMarkup()
+    pids = list(DATA["products"].keys())
+    for pid in pids[:8]:
+        p = DATA["products"][pid]
+        if p.get("stock") is not None and p["stock"] <= 0:
+            m.add(btn(f"❌ {p['name']} — אזל", "noop"))
+        else:
+            m.add(btn(f"🌿 {p['name']} — {price_label(p)}", f"add_{pid}"))
+    if len(pids) > 8:
+        m.add(btn("🌱 עוד מוצרים…", "menu_products"))
+    by_id = {x["id"]: x for x in DATA["menu"]}
+
+    def b(mid):
+        it = by_id.get(mid)
+        return btn(it["title"], f"menu_{mid}") if it else None
+
+    for row in (("cart", "orders"), ("deals", "featured"), ("rep", "invite")):
+        btns = [x for x in (b(i) for i in row) if x]
+        if btns:
+            m.row(*btns)
+    return m
+
+
+def send_home(uid, text, keyboard=True):
+    head = (text + "\n\n") if text else ""
+    if not is_open():
+        head += "🔒 העסק סגור כרגע להזמנות — אפשר להסתכל ולחזור בקרוב.\n\n"
+    safe_send(uid, head + "👇 לחצו על מוצר כדי להוסיף אותו לעגלה, או בחרו אפשרות:",
+              reply_markup=home_markup(), parse_mode="HTML")
+    if keyboard:
+        safe_send(uid, "⌨️ התפריט המהיר זמין גם בכפתורים למטה.", reply_markup=main_menu())
+
+
+def run_menu_item(uid, item):
+    rep_mode.discard(uid)
+    pending_input.pop(uid, None)
+    kind = item["kind"]
+    if kind == "products":
+        show_products(uid)
+    elif kind == "deals":
+        show_deals(uid)
+    elif kind == "featured":
+        show_featured(uid)
+    elif kind == "cart":
+        show_cart(uid)
+    elif kind == "orders":
+        show_my_orders(uid)
+    elif kind == "rep":
+        start_rep(uid)
+    elif kind == "invite":
+        send_invite(uid)
+    else:
+        safe_send(uid, item.get("text") or "—")
+
+
 def handle_pending_input(m, u, kind):
     uid = u["id"]
     text = (m.text or "").strip()
@@ -1184,29 +1224,11 @@ def route_customer(m, u):
 
     item = next((x for x in DATA["menu"] if x["title"] == text), None)
     if item:
-        rep_mode.discard(uid)
-        pending_input.pop(uid, None)
-        kind = item["kind"]
-        if kind == "products":
-            show_products(uid)
-        elif kind == "deals":
-            show_deals(uid)
-        elif kind == "featured":
-            show_featured(uid)
-        elif kind == "cart":
-            show_cart(uid)
-        elif kind == "orders":
-            show_my_orders(uid)
-        elif kind == "rep":
-            start_rep(uid)
-        elif kind == "invite":
-            send_invite(uid)
-        else:
-            safe_send(uid, item.get("text") or "—")
+        run_menu_item(uid, item)
         return
 
     if text == "/menu":
-        safe_send(uid, "בחרו אפשרות מהתפריט 👇", reply_markup=main_menu())
+        send_home(uid, "בחרו מוצר או אפשרות:")
         return
     if text == "/cart":
         show_cart(uid)
@@ -1647,14 +1669,11 @@ def handle_admin_state(m):
         except ValueError:
             safe_send(cid, "צריך מספר, נסה שוב:")
             return
-        admin_state["state"] = "np_cat"
-        safe_send(cid, "קטגוריה (למשל: עציצי בית / צמחי גינה):")
-    elif st == "np_cat":
         with LOCK:
             pid = f"p{DATA['next_product_num']}"
             DATA["next_product_num"] += 1
             DATA["products"][pid] = {
-                "name": tmp["name"], "price": tmp["price"], "category": text,
+                "name": tmp["name"], "price": tmp["price"], "category": "כללי",
                 "on_deal": False, "deal_price": None, "stock": None, "photo": None, "desc": "", "featured": False,
             }
             save_data()
@@ -1797,7 +1816,7 @@ def on_message(m):
 
 
 CUSTOMER_EXACT = {"cart", "clearcart", "checkout", "confirm_order", "browse", "ck_note", "ck_addr", "ck_phone", "backcart"}
-CUSTOMER_PREFIX = ("add_", "cq_", "cat_", "rate_", "reorder_")
+CUSTOMER_PREFIX = ("add_", "cq_", "cat_", "rate_", "reorder_", "menu_")
 
 
 def handle_customer_callback(call, data):
@@ -1806,6 +1825,13 @@ def handle_customer_callback(call, data):
     u = get_user(chat_id)
     if not u or u["status"] != "active" or u.get("blocked"):
         answer(call, "לא זמין כרגע")
+        return
+
+    if data.startswith("menu_"):
+        item = next((x for x in DATA["menu"] if x["id"] == data[5:]), None)
+        answer(call)
+        if item:
+            run_menu_item(chat_id, item)
         return
 
     if data.startswith("add_"):
