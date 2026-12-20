@@ -164,6 +164,10 @@ _backup_lock = threading.Lock()
 _backup_state = {"dirty": False}
 
 
+DEFAULT_QUICK = ["שלום! איך אפשר לעזור? 🌿", "יש במלאי ✅", "אזל כרגע, נעדכן אותך כשיחזור 🌱",
+                 "ההזמנה בדרך אליך, תגיע בעוד כ-45 דקות 🚚", "אפשר לשלוח לי כתובת מדויקת?", "תודה רבה! 💙"]
+
+
 def default_data():
     return {
         "users": {},
@@ -175,7 +179,8 @@ def default_data():
         "next_product_num": 5,
         "next_courier_num": 1,
         "settings": {"open": True, "closed_msg": DEFAULT_CLOSED_MSG, "low_stock": 3, "eta_msg": DEFAULT_ETA_MSG,
-                     "first_gift": "צמח מיני במתנה 🌱", "referral_amount": 50, "panel_pw": None},
+                     "first_gift": "צמח מיני במתנה 🌱", "referral_amount": 50, "panel_pw": None,
+                     "quick": DEFAULT_QUICK},
         "chats": {},
         "chat_meta": {},
         "sessions": {},
@@ -2516,8 +2521,91 @@ def api_chat(uid, after):
             "orders": len(orders), "done": len(done), "spent": sum(o.get("total", 0) for o in done),
             "open": ", ".join(f"#{o['id']} ({o['status']})" for o in orders if o["status"] in OPEN_STATUSES),
             "created": now_str(u.get("created")), "tg": chat_url(u) if u.get("username") else "",
+            "orders_list": [{"id": o["id"], "status": o["status"], "total": o.get("total", 0),
+                             "items": ", ".join(f"{i['name']} ×{i['qty']}" for i in o.get("items", []))[:120],
+                             "actions": order_actions(o)} for o in orders[-6:][::-1]],
         }
     return {"msgs": msgs, "info": info}
+
+
+def order_actions(o):
+    st = o["status"]
+    if st == STATUS_NEW:
+        return ["ok", "way", "cancel"]
+    if st == STATUS_OK:
+        return ["way", "done", "cancel"]
+    if st == STATUS_COURIER:
+        return ["done", "cancel"]
+    return []
+
+
+def api_order(oid, action):
+    o = find_order(oid)
+    if not o:
+        return False, "הזמנה לא נמצאה"
+    if action not in order_actions(o):
+        return False, "הפעולה לא זמינה בסטטוס הנוכחי"
+    target = {"ok": STATUS_OK, "way": STATUS_COURIER, "done": STATUS_DONE, "cancel": STATUS_CANCEL}[action]
+    set_status(o, target)
+    chat_log(o["user_id"], "a", "text", f"📦 עדכון: הזמנה #{o['id']} — {target}")
+    return True, ""
+
+
+def api_products():
+    return {"products": [{"id": pid, "name": p["name"], "price": price_label(p), "stock": p.get("stock")}
+                         for pid, p in DATA["products"].items()]}
+
+
+def api_sendproduct(uid, pid):
+    u, p = get_user(uid), DATA["products"].get(pid)
+    if not u or not p:
+        return False, "לא נמצא"
+    send_product_card(int(uid), pid)
+    chat_log(uid, "a", "photo" if p.get("photo") else "text", f"🌿 {p['name']} — {price_label(p)}", p.get("photo"))
+    return True, ""
+
+
+def api_block(uid, blocked):
+    u = get_user(uid)
+    if not u:
+        return False
+    with LOCK:
+        u["blocked"] = bool(blocked)
+        save_data()
+    return True
+
+
+def api_quick_get():
+    return {"list": list(DATA["settings"].get("quick") or [])}
+
+
+def api_quick_save(lst):
+    clean = [str(x).strip()[:300] for x in (lst or []) if str(x).strip()][:20]
+    with LOCK:
+        DATA["settings"]["quick"] = clean
+        save_data()
+
+
+def api_sendphoto(uid, data, caption):
+    u = get_user(uid)
+    if not u:
+        return False, "לקוח לא נמצא"
+    if len(data) < 100 or len(data) > 6 * 1024 * 1024:
+        return False, "התמונה לא תקינה או גדולה מדי"
+    f = io.BytesIO(data)
+    f.name = "photo.jpg"
+    try:
+        sent = bot.send_photo(int(uid), f, caption=(caption or "")[:900] or None)
+    except Exception as e:
+        print("שליחת תמונה מהאפליקציה נכשלה:", e)
+        return False, "לא הצלחתי לשלוח (אולי הלקוח חסם את הבוט)"
+    fid = None
+    try:
+        fid = sent.photo[-1].file_id
+    except Exception:
+        pass
+    chat_log(uid, "a", "photo", caption or "", fid)
+    return True, ""
 
 
 def api_send(uid, text):
@@ -2583,6 +2671,8 @@ class AppHandler(BaseHTTPRequestHandler):
         except ValueError:
             n = 0
         if n <= 0 or n > 20000:
+            if n > 0:
+                self.close_connection = True
             return {}
         try:
             d = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -2618,6 +2708,10 @@ class AppHandler(BaseHTTPRequestHandler):
                     after = 0
                 r = api_chat((q.get("uid") or [""])[0], after)
                 self._json(200, r) if r else self._json(404, {"error": "לקוח לא נמצא"})
+            elif p == "/api/quick":
+                self._json(200, api_quick_get())
+            elif p == "/api/products":
+                self._json(200, api_products())
             elif p == "/api/file":
                 data, ctype = api_file((q.get("id") or [""])[0])
                 if data:
@@ -2638,6 +2732,23 @@ class AppHandler(BaseHTTPRequestHandler):
             url = urllib.parse.urlparse(self.path)
             q = urllib.parse.parse_qs(url.query)
             p = url.path
+            if p == "/api/sendphoto":
+                if not valid_session(self._token(q)):
+                    self.close_connection = True
+                    self._json(401, {"error": "נדרשת כניסה"})
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = 0
+                if n <= 0 or n > 6 * 1024 * 1024:
+                    self.close_connection = True
+                    self._json(400, {"error": "התמונה גדולה מדי"})
+                    return
+                raw = self.rfile.read(n)
+                ok, err = api_sendphoto((q.get("uid") or [""])[0], raw, (q.get("cap") or [""])[0])
+                self._json(200, {"ok": True}) if ok else self._json(400, {"error": err})
+                return
             body = self._body()
             if p == "/api/login":
                 ip = self._ip()
@@ -2670,6 +2781,22 @@ class AppHandler(BaseHTTPRequestHandler):
             if p == "/api/send":
                 ok, err = api_send(str(body.get("uid", "")), str(body.get("text", "")))
                 self._json(200, {"ok": True}) if ok else self._json(400, {"error": err})
+            elif p == "/api/order":
+                try:
+                    oid = int(body.get("oid"))
+                except (TypeError, ValueError):
+                    oid = 0
+                ok, err = api_order(oid, str(body.get("action", "")))
+                self._json(200, {"ok": True}) if ok else self._json(400, {"error": err})
+            elif p == "/api/sendproduct":
+                ok, err = api_sendproduct(str(body.get("uid", "")), str(body.get("pid", "")))
+                self._json(200, {"ok": True}) if ok else self._json(400, {"error": err})
+            elif p == "/api/block":
+                ok = api_block(str(body.get("uid", "")), bool(body.get("blocked")))
+                self._json(200, {"ok": True}) if ok else self._json(404, {"error": "לקוח לא נמצא"})
+            elif p == "/api/quick":
+                api_quick_save(body.get("list") if isinstance(body.get("list"), list) else [])
+                self._json(200, {"ok": True})
             elif p == "/api/logout":
                 tok = self._token(q)
                 with LOCK:
@@ -2761,7 +2888,7 @@ input,textarea{font:inherit;border:1px solid #d1d7db;border-radius:10px;padding:
 .badge{background:#25d366;color:#fff;border-radius:11px;min-width:22px;height:22px;padding:0 6px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
 .empty{padding:40px 20px;text-align:center;color:#667781}
 #chat{background:#efeae2}
-#info{background:#fff;border-bottom:1px solid #ddd;padding:12px 16px;font-size:14px;line-height:1.7;max-height:45vh;overflow-y:auto}
+#info{background:#fff;border-bottom:1px solid #ddd;padding:12px 16px;font-size:14px;line-height:1.7;max-height:48vh;overflow-y:auto}
 #info b{color:#54656f}
 #info a.btn{display:inline-block;margin-top:6px;text-decoration:none;padding:8px 14px;font-size:14px}
 #msgs{flex:1;overflow-y:auto;padding:10px 10px 6px;display:flex;flex-direction:column;gap:3px;background:#efeae2}
@@ -2776,6 +2903,18 @@ input,textarea{font:inherit;border:1px solid #d1d7db;border-radius:10px;padding:
 #comp textarea{border-radius:22px;border:0;max-height:120px;resize:none;height:44px}
 #send{width:46px;height:46px;border-radius:50%;background:#00a884;color:#fff;border:0;font-size:20px;flex:none;cursor:pointer}
 #send:disabled{opacity:.5}
+.tools{display:flex;gap:6px;padding:6px 8px 0;background:#f0f2f5;overflow-x:auto}
+.chip{background:#fff;border:1px solid #d1d7db;border-radius:16px;padding:5px 11px;font:inherit;font-size:13.5px;cursor:pointer;white-space:nowrap}
+#sheet{position:fixed;inset:0;background:#0006;display:flex;align-items:flex-end;z-index:8}
+#sheet .box{background:#fff;width:100%;max-height:78vh;border-radius:16px 16px 0 0;display:flex;flex-direction:column}
+#sheet .hd{display:flex;align-items:center;padding:12px 16px;font-weight:700;border-bottom:1px solid #eee;gap:8px}
+#sheet .bd{overflow-y:auto;padding:4px 0 12px}
+.it{padding:12px 16px;border-bottom:1px solid #f0f2f5;display:flex;gap:10px;align-items:center}
+.it .t{flex:1}
+.sm{background:#008069;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer}
+.sm.red{background:#c62828}.sm.gray{background:#667781}.sm:disabled{opacity:.5}
+.ord{border:1px solid #e3e6e8;border-radius:10px;padding:8px 10px;margin-top:8px}
+.ord .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 #toast{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:9px 16px;border-radius:20px;font-size:14px;z-index:9;max-width:90%}
 </style>
 </head>
@@ -2806,11 +2945,18 @@ input,textarea{font:inherit;border:1px solid #d1d7db;border-radius:10px;padding:
   </div>
   <div id="info" class="hidden"></div>
   <div id="msgs"></div>
+  <div class="tools">
+    <button class="chip" id="tq">⚡ תשובות מהירות</button>
+    <button class="chip" id="tp">📦 שלח מוצר</button>
+    <button class="chip" id="tc">📷 תמונה</button>
+    <input type="file" id="file" accept="image/*" class="hidden">
+  </div>
   <div id="comp">
     <textarea id="ta" rows="1" placeholder="הקלד הודעה…"></textarea>
     <button id="send">➤</button>
   </div>
 </div>
+<div id="sheet" class="hidden"><div class="box"><div class="hd"><span id="sht" style="flex:1"></span><button class="sm gray" id="shx">סגור</button></div><div class="bd" id="shb"></div></div></div>
 <div id="toast" class="hidden"></div>
 
 <script>
@@ -2821,7 +2967,7 @@ function $(id){return document.getElementById(id);}
 function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined&&txt!==null)e.textContent=txt;return e;}
 var token='';try{token=localStorage.getItem('zt')||'';}catch(e){}
 function setTok(t){token=t;try{localStorage.setItem('zt',t);}catch(e){}}
-var pollT=null,cur=null,lastI=0,lastDay='',chats=[];
+var pollT=null,cur=null,lastI=0,lastDay='',chats=[],lastInfo='';
 function stopPolls(){if(pollT){clearInterval(pollT);pollT=null;}}
 function poll(fn,ms){stopPolls();pollT=setInterval(function(){if(!document.hidden)fn();},ms);}
 function show(id){['login','list','chat'].forEach(function(s){$(s).classList.toggle('hidden',s!==id);});}
@@ -2871,7 +3017,7 @@ $('logout').onclick=function(){try{api('/api/logout',{});}catch(e){}setTok('');s
 
 /* ---------- צ'אט ---------- */
 function openChat(c){
-  cur=c.id;lastI=0;lastDay='';$('msgs').textContent='';$('info').classList.add('hidden');
+  cur=c.id;lastI=0;lastDay='';lastInfo='';$('msgs').textContent='';$('info').classList.toggle('hidden',infoPref()==='0');
   $('cnm').textContent=c.name;$('csub').textContent=c.un?('\u2066@'+c.un+'\u2069'):'';$('cav').textContent=ini(c.name);
   show('chat');loadChat(true);poll(function(){loadChat(false);},2500);
 }
@@ -2900,17 +3046,30 @@ function addMsg(x){
   b.appendChild(el('span','tm',hhmm(x.ts)));
   m.appendChild(b);
 }
+var AL={ok:'✅ אשר',way:'🚗 בדרך',done:'✔️ נמסרה',cancel:'❌ בטל'};
 function renderInfo(i){
-  var d=$('info');if(!i)return;d.textContent='';
+  var d=$('info');if(!i)return;var sig=JSON.stringify(i);if(sig===lastInfo)return;lastInfo=sig;d.textContent='';
   function line(l,v){if(v===''||v===null||v===undefined)return;var p=el('div');p.appendChild(el('b','',l+': '));p.appendChild(document.createTextNode(String(v)));d.appendChild(p);}
   line('שם',i.name);line('שם משתמש',i.un?('\u2066@'+i.un+'\u2069'):'');line('טלפון',i.phone);line('כתובת',i.address);
   line('סטטוס',i.status);line('הזמנות',i.orders+' (נמסרו: '+i.done+')');line('סה"כ רכישות',i.spent+'₪');
   if(i.credit)line('קרדיט',i.credit+'₪');if(i.open)line('הזמנות פתוחות',i.open);
   line('הצטרף',i.created);if(i.blocked)line('חסום','כן');
+  if(i.orders_list&&i.orders_list.length){var h=el('div');h.style.marginTop='8px';h.appendChild(el('b','','הזמנות אחרונות:'));d.appendChild(h);
+    i.orders_list.forEach(function(o){var w=el('div','ord');w.appendChild(el('div','','#'+o.id+' • '+o.status+' • '+o.total+'₪'));
+      var it=el('div','',o.items);it.style.color='#667781';w.appendChild(it);
+      if(o.actions.length){var ac=el('div','acts');o.actions.forEach(function(a){var lb=AL[a],bt=el('button','sm'+(a==='cancel'?' red':''),lb),armed=false;
+        bt.onclick=function(){if(a==='cancel'&&!armed){armed=true;bt.textContent='בטוח? לחץ שוב';setTimeout(function(){armed=false;bt.textContent=lb;},3000);return;}
+          bt.disabled=true;api('/api/order',{oid:o.id,action:a}).then(function(){toast('עודכן ✅');loadChat(true);}).catch(function(e){toast(e.message);bt.disabled=false;});};
+        ac.appendChild(bt);});w.appendChild(ac);}
+      d.appendChild(w);});}
+  var bb=el('button','sm'+(i.blocked?'':' red'),i.blocked?'✅ שחרר חסימה':'🚫 חסום לקוח');bb.style.margin='10px 0 0';
+  bb.onclick=function(){api('/api/block',{uid:cur,blocked:!i.blocked}).then(function(){toast('עודכן ✅');loadChat(true);}).catch(function(e){toast(e.message);});};
+  d.appendChild(bb);
   if(i.tg){var a=el('a','btn','פתח בטלגרם');a.href=i.tg;a.target='_blank';a.rel='noopener';
     a.onclick=function(e){if(tg&&tg.openTelegramLink&&i.tg.indexOf('https://t.me/')===0){e.preventDefault();tg.openTelegramLink(i.tg);}};d.appendChild(a);}
 }
-$('ibtn').onclick=function(){$('info').classList.toggle('hidden');};
+function infoPref(){try{return localStorage.getItem('zi');}catch(e){return null;}}
+$('ibtn').onclick=function(){var h=$('info').classList.toggle('hidden');try{localStorage.setItem('zi',h?'0':'1');}catch(e){}};
 $('back').onclick=function(){showList();};
 function sendMsg(){
   var ta=$('ta'),t=ta.value.trim();if(!t||!cur)return;
@@ -2923,6 +3082,58 @@ $('send').onclick=sendMsg;
 $('ta').oninput=function(){this.style.height='44px';this.style.height=Math.min(this.scrollHeight,120)+'px';};
 $('ta').onkeydown=function(e){if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendMsg();}};
 document.addEventListener('visibilitychange',function(){if(!document.hidden){if(cur)loadChat(false);else if(!$('list').classList.contains('hidden'))loadList();}});
+
+/* ---------- כלים בצ'אט ---------- */
+function sheet(title){$('sht').textContent=title;var b=$('shb');b.textContent='';$('sheet').classList.remove('hidden');return b;}
+function closeSheet(){$('sheet').classList.add('hidden');}
+$('shx').onclick=closeSheet;
+$('sheet').onclick=function(e){if(e.target===this)closeSheet();};
+$('tq').onclick=function(){
+  api('/api/quick').then(function(j){
+    var b=sheet('⚡ תשובות מהירות');
+    j.list.forEach(function(t){var r=el('div','it');r.appendChild(el('div','t',t));
+      r.onclick=function(){var ta=$('ta');ta.value=(ta.value?ta.value+' ':'')+t;ta.oninput();closeSheet();ta.focus();};b.appendChild(r);});
+    var ed=el('div','it'),eb=el('button','sm gray','✏️ ערוך את התשובות');eb.onclick=function(){editQuick(j.list);};ed.appendChild(eb);b.appendChild(ed);
+  }).catch(function(){});
+};
+function editQuick(list){
+  var b=sheet('✏️ תשובות מהירות — שורה לכל תשובה');
+  var t=document.createElement('textarea');t.style.height='220px';t.value=list.join('\n');
+  var w=el('div','it');w.style.flexDirection='column';w.style.alignItems='stretch';w.appendChild(t);
+  var sv=el('button','sm','שמור');sv.style.padding='10px';
+  sv.onclick=function(){api('/api/quick',{list:t.value.split('\n')}).then(function(){toast('נשמר ✅');closeSheet();}).catch(function(e){toast(e.message);});};
+  w.appendChild(sv);b.appendChild(w);
+}
+$('tp').onclick=function(){
+  api('/api/products').then(function(j){
+    var b=sheet('📦 שלח מוצר ללקוח');
+    if(!j.products.length)b.appendChild(el('div','empty','אין מוצרים'));
+    j.products.forEach(function(p){var r=el('div','it');
+      r.appendChild(el('div','t',p.name+' — '+p.price+((p.stock!==null&&p.stock<=0)?' (אזל)':'')));
+      var s=el('button','sm','שלח');
+      s.onclick=function(){s.disabled=true;api('/api/sendproduct',{uid:cur,pid:p.id}).then(function(){toast('נשלח ללקוח ✅');closeSheet();loadChat(true);}).catch(function(e){toast(e.message);s.disabled=false;});};
+      r.appendChild(s);b.appendChild(r);});
+  }).catch(function(){});
+};
+$('tc').onclick=function(){$('file').click();};
+$('file').onchange=function(){
+  var f=this.files&&this.files[0];this.value='';if(!f||!cur)return;
+  var img=new Image(),url=URL.createObjectURL(f),uid=cur;
+  img.onload=function(){
+    var sc=Math.min(1,1280/Math.max(img.width,img.height)),c=document.createElement('canvas');
+    c.width=Math.round(img.width*sc);c.height=Math.round(img.height*sc);
+    c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);
+    c.toBlob(function(bl){
+      var cap=$('ta').value.trim();toast('שולח תמונה…');
+      fetch('/api/sendphoto?uid='+encodeURIComponent(uid)+'&cap='+encodeURIComponent(cap),
+        {method:'POST',headers:{'Authorization':'Bearer '+token,'Content-Type':'image/jpeg'},body:bl})
+      .then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||'שגיאה');});})
+      .then(function(){$('ta').value='';toast('נשלח ✅');loadChat(true);})
+      .catch(function(e){toast(e.message);});
+    },'image/jpeg',0.85);
+  };
+  img.onerror=function(){toast('לא הצלחתי לקרוא את התמונה');};img.src=url;
+};
 
 /* ---------- כניסה ---------- */
 function doPw(){
