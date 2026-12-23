@@ -145,6 +145,7 @@ DEFAULT_MENU = [
     {"id": "orders", "kind": "orders", "title": "📦 ההזמנות שלי"},
     {"id": "rep", "kind": "rep", "title": "💬 לדבר עם נציג"},
     {"id": "invite", "kind": "invite", "title": "🎁 חבר מביא חבר"},
+    {"id": "reviews", "kind": "reviews", "title": "⭐ ביקורות"},
 ]
 
 STATUS_NEW = "התקבלה"
@@ -179,12 +180,14 @@ def default_data():
         "next_product_num": 5,
         "next_courier_num": 1,
         "settings": {"open": True, "closed_msg": DEFAULT_CLOSED_MSG, "low_stock": 3, "eta_msg": DEFAULT_ETA_MSG,
-                     "first_gift": "צמח מיני במתנה 🌱", "referral_amount": 50, "panel_pw": None,
-                     "quick": DEFAULT_QUICK},
+                     "gift_rules": [{"who": "new", "min": 0, "gift": "צמח מיני במתנה 🌱"}], "referral_amount": 50, "panel_pw": None,
+                     "quick": DEFAULT_QUICK,
+                     "welcome_promo": ""},
         "chats": {},
+        "reviews": [],
         "chat_meta": {},
         "sessions": {},
-        "meta": {"saved_at": 0, "backup_msg_id": None, "last_backup": 0, "last_daily": "", "chat_seq": 0},
+        "meta": {"saved_at": 0, "backup_msg_id": None, "last_backup": 0, "last_daily": "", "chat_seq": 0, "review_seq": 0},
     }
 
 
@@ -193,6 +196,20 @@ def normalize(d):
     for k, v in base.items():
         if k not in d:
             d[k] = v
+    st0 = d["settings"]
+    if "gift_rules" not in st0:          # מעבר מהגרסאות הישנות: מתנה אחת → חוקי מתנות
+        rules = []
+        fg = (st0["first_gift"] if "first_gift" in st0 else "צמח מיני במתנה 🌱") or ""
+        if fg.strip() not in ("", "-"):
+            rules.append({"who": "new", "min": 0, "gift": fg.strip()})
+        og = (st0.get("order_gift") or "").strip()
+        if og not in ("", "-"):
+            rules.append({"who": "all", "min": 0, "gift": og})
+        st0["gift_rules"] = rules
+    if not st0.get("reviews_menu_added"):   # כפתור ביקורות בתפריט הלקוח (פעם אחת)
+        if not any(x.get("id") == "reviews" for x in d["menu"]):
+            d["menu"].append({"id": "reviews", "kind": "reviews", "title": "⭐ ביקורות"})
+        st0["reviews_menu_added"] = True
     for k, v in base["settings"].items():
         d["settings"].setdefault(k, v)
     for k, v in base["meta"].items():
@@ -200,6 +217,7 @@ def normalize(d):
     for p in d["products"].values():
         p.setdefault("stock", None)
         p.setdefault("photo", None)
+        p.setdefault("video", None)
         p.setdefault("desc", "")
         p.setdefault("featured", False)
         p.setdefault("on_deal", False)
@@ -390,12 +408,25 @@ def is_open():
 
 
 def item_price(p):
+    if p.get("price_text"):
+        return 0
     if p.get("on_deal") and p.get("deal_price"):
         return p["deal_price"]
     return p["price"]
 
 
+def parse_price(text):
+    """מספר ← ('num', n). כל טקסט אחר ← ('text', טקסט) למשל 'החל מ-30 לפי גודל'."""
+    t = (text or "").strip()
+    n = re.sub(r"[₪,\s]|ש\"ח|שקל(ים)?", "", t)
+    if re.fullmatch(r"\d+(\.\d+)?", n):
+        return "num", int(round(float(n)))
+    return "text", t[:80]
+
+
 def price_label(p):
+    if p.get("price_text"):
+        return p["price_text"]
     if p.get("on_deal") and p.get("deal_price"):
         return f"{p['price']}₪ ➜ 🔥{p['deal_price']}₪"
     return f"{p['price']}₪"
@@ -631,6 +662,8 @@ def cmd_start(m):
 
     if u["status"] in ("id", "rejected"):
         safe_send(chat_id, WELCOME)
+        if promo_text():
+            safe_send(chat_id, promo_text())
         safe_send(chat_id, WHY_US)
     send_step_prompt(u)
 
@@ -734,7 +767,7 @@ def finish_registration(u):
     uid = u["id"]
     safe_send(
         uid,
-        f"🎉 מעולה {esc(u['name'])}, סיימנו! עכשיו אפשר להזמין, לדבר עם נציג ועוד.\nבחרו אפשרות מהתפריט:" + gift_line(u),
+        f"🎉 מעולה {esc(u['name'])}, סיימנו! עכשיו אפשר להזמין, לדבר עם נציג ועוד.\nבחרו אפשרות מהתפריט:" + gift_line(u) + (f"\n\n{esc(promo_text())}" if promo_text() else ""),
         reply_markup=main_menu(), parse_mode="HTML",
     )
     send_home(uid, "", keyboard=False)
@@ -790,11 +823,19 @@ def send_product_card(uid, pid):
         m.add(btn("➕ הוסף לעגלה", f"add_{pid}"))
     text = product_text(p)
     if p.get("photo"):
+        if p.get("video"):
+            m.add(btn("🎬 צפה בסרטון", f"pv_{pid}"))
         try:
             bot.send_photo(uid, p["photo"], caption=text, parse_mode="HTML", reply_markup=m)
             return
         except Exception as e:
             print("שליחת תמונת מוצר נכשלה:", e)
+    elif p.get("video"):
+        try:
+            bot.send_video(uid, p["video"], caption=text, parse_mode="HTML", reply_markup=m)
+            return
+        except Exception as e:
+            print("שליחת סרטון מוצר נכשלה:", e)
     safe_send(uid, text, parse_mode="HTML", reply_markup=m)
 
 
@@ -879,6 +920,21 @@ def _edit_or_send(uid, edit, text, markup):
     safe_send(uid, text, reply_markup=markup, parse_mode="HTML")
 
 
+def cart_line(p, q):
+    if p.get("price_text"):
+        return f"• {esc(p['name'])} ×{q} — {esc(p['price_text'])}"
+    return f"• {esc(p['name'])} ×{q} — {item_price(p) * q}₪"
+
+
+def order_line(i):
+    if i.get("ptext"):
+        return f"• {esc(i['name'])} ×{i['qty']} — {esc(i['ptext'])}"
+    return f"• {esc(i['name'])} ×{i['qty']} — {i['price'] * i['qty']}₪"
+
+
+TEXT_PRICE_NOTE = "\n📌 יש מוצר במחיר לתיאום — נסכם איתכם את המחיר לפני המשלוח."
+
+
 def show_cart(uid, edit=None):
     items = cart_items(uid)
     m = types.InlineKeyboardMarkup()
@@ -887,8 +943,10 @@ def show_cart(uid, edit=None):
         m.add(btn("🌱 למוצרים", "browse"))
     else:
         total = sum(item_price(p) * q for _, p, q in items)
-        lines = [f"• {esc(p['name'])} ×{q} — {item_price(p) * q}₪" for _, p, q in items]
+        lines = [cart_line(p, q) for _, p, q in items]
         text = "🛒 <b>העגלה שלכם</b>\n\n" + "\n".join(lines) + f"\n\n💰 <b>סה״כ: {total}₪</b>"
+        if any(p.get("price_text") for _, p, _q in items):
+            text += TEXT_PRICE_NOTE
         for pid, p, q in items:
             m.row(btn("➖", f"cq_m_{pid}"), btn(f"{p['name']} ×{q}", "noop"), btn("➕", f"cq_p_{pid}"))
         m.row(btn("✅ סיום הזמנה", "checkout"))
@@ -903,12 +961,13 @@ def show_checkout(uid, edit=None):
         show_cart(uid, edit)
         return
     total = sum(item_price(p) * q for _, p, q in items)
-    lines = [f"• {esc(p['name'])} ×{q} — {item_price(p) * q}₪" for _, p, q in items]
+    lines = [cart_line(p, q) for _, p, q in items]
     note = drafts.setdefault(uid, {"note": ""}).get("note", "")
     pr = pricing(u, total)
     text = (
         "📋 <b>סיכום ההזמנה</b>\n\n" + "\n".join(lines) +
-        pricing_lines(pr) + f"\n\n💰 <b>סה״כ לתשלום: {pr['final']}₪</b> (מזומן לשליח)\n"
+        pricing_lines(pr) + f"\n\n💰 <b>סה״כ לתשלום: {pr['final']}₪</b> (מזומן לשליח)"
+        + (TEXT_PRICE_NOTE if any(p.get("price_text") for _, p, _q in items) else "") + "\n"
         f"📍 {esc(u.get('address'))}\n"
         f"📞 {esc(u.get('phone')) or 'נדבר איתכם בטלגרם'}"
     )
@@ -934,7 +993,10 @@ def place_order(u, note=""):
                 problems.append(f"{p['name']} (נותרו {max(st, 0)})")
                 continue
             price = item_price(p)
-            items.append({"pid": pid, "name": p["name"], "price": price, "qty": qty})
+            it = {"pid": pid, "name": p["name"], "price": price, "qty": qty}
+            if p.get("price_text"):
+                it["ptext"] = p["price_text"]
+            items.append(it)
             total += price * qty
         if problems:
             return None, problems
@@ -950,6 +1012,7 @@ def place_order(u, note=""):
             "discount": pr["discount"],
             "credit_used": pr["credit"],
             "first": pr["first"],
+            "gifts": gifts_for(pr["first"], pr["final"]),
             "status": STATUS_NEW,
             "created": time.time(),
             "courier": None,
@@ -992,15 +1055,14 @@ def progress_line(status):
 
 
 def customer_order_text(o):
-    lines = [f"• {esc(i['name'])} ×{i['qty']} — {i['price'] * i['qty']}₪" for i in o["items"]]
+    lines = [order_line(i) for i in o["items"]]
     text = (f"🧾 <b>הזמנה #{o['id']}</b> • {now_str(o['created'])}\n"
             f"{progress_line(o['status'])}\n\n" + "\n".join(lines) +
             (f"\n🏷️ הנחה: −{o['discount']}₪" if o.get("discount") else "") +
             f"\n💰 סה״כ לתשלום: {o['total']}₪ (מזומן לשליח)")
     if o.get("note"):
         text += f"\n📝 {esc(o['note'])}"
-    if o.get("first") and gift_text():
-        text += f"\n🎁 מתנה בהזמנה הראשונה: {esc(gift_text())}"
+    text += gift_lines(o.get("gifts") or [])
     if o.get("rating"):
         text += f"\n{'⭐' * o['rating']}"
     return text
@@ -1015,6 +1077,74 @@ def show_my_orders(uid):
         m = types.InlineKeyboardMarkup()
         m.add(btn("🔁 הזמן שוב", f"reorder_{o['id']}"))
         safe_send(uid, customer_order_text(o), parse_mode="HTML", reply_markup=m)
+
+
+def avg_rating():
+    rs = [o["rating"] for o in DATA["orders"] if o.get("rating")]
+    return (sum(rs) / len(rs), len(rs)) if rs else (0, 0)
+
+
+def short_name(u):
+    n = user_name(u).strip()
+    return (n.split() or ["לקוח"])[0]
+
+
+def show_reviews(uid):
+    avg, n = avg_rating()
+    ok = [r for r in DATA["reviews"] if r["status"] == "ok"][-8:][::-1]
+    m = types.InlineKeyboardMarkup()
+    m.row(btn("🌱 למוצרים", "browse"))
+    if not ok and not n:
+        safe_send(uid, "⭐ עדיין אין ביקורות.\nאחרי ההזמנה הראשונה אפשר להיות הראשונים לכתוב 💙", reply_markup=m)
+        return
+    text = "⭐ <b>מה הלקוחות אומרים</b>\n"
+    if n:
+        text += f"דירוג ממוצע: <b>{avg:.1f}</b> מתוך 5 ({n} דירוגים)\n"
+    text += "\n"
+    for r in ok:
+        text += f"{'⭐' * r['stars']} <b>{esc(r['name'])}</b>\n״{esc(r['text'])}״\n\n"
+    safe_send(uid, text.strip(), parse_mode="HTML", reply_markup=m)
+
+
+def handle_review_text(u, kind, text):
+    try:
+        _, oid, stars = kind.split(":")
+        oid, stars = int(oid), int(stars)
+    except ValueError:
+        return
+    if not text:
+        return
+    with LOCK:
+        DATA["meta"]["review_seq"] = DATA["meta"].get("review_seq", 0) + 1
+        r = {"id": DATA["meta"]["review_seq"], "uid": u["id"], "oid": oid, "stars": stars,
+             "text": text[:400], "name": short_name(u), "status": "pending", "ts": time.time()}
+        DATA["reviews"].append(r)
+        save_data()
+    safe_send(u["id"], "תודה רבה! 💙 הביקורת תופיע ללקוחות אחרי שנאשר אותה.")
+    m = types.InlineKeyboardMarkup()
+    m.row(btn("✅ אשר להצגה", f"rv_ok_{r['id']}"), btn("🗑️ מחק", f"rv_del_{r['id']}"))
+    safe_send(ADMIN_CHAT_ID, f"✍️ <b>ביקורת חדשה</b>\n{'⭐' * stars} מאת {esc(user_name(u))}\n״{esc(r['text'])}״",
+              parse_mode="HTML", reply_markup=m)
+
+
+def show_reviews_admin(chat_id):
+    revs = DATA["reviews"][-12:][::-1]
+    avg, n = avg_rating()
+    head = "⭐ <b>ביקורות</b>" + (f" — ממוצע {avg:.1f} ({n} דירוגים)" if n else "")
+    if not revs:
+        safe_send(chat_id, head + "\n\nעדיין אין ביקורות כתובות.", parse_mode="HTML")
+        return
+    text = head + "\n(ללקוחות מוצגות רק הביקורות המאושרות)\n\n"
+    m = types.InlineKeyboardMarkup()
+    for r in revs:
+        icon = "✅" if r["status"] == "ok" else "⏳"
+        text += f"{icon} #{r['id']} {'⭐' * r['stars']} <b>{esc(r['name'])}</b>: ״{esc(r['text'])}״\n\n"
+        row = []
+        if r["status"] != "ok":
+            row.append(btn(f"✅ אשר #{r['id']}", f"rv_ok_{r['id']}"))
+        row.append(btn(f"🗑️ מחק #{r['id']}", f"rv_del_{r['id']}"))
+        m.row(*row)
+    safe_send(chat_id, text, parse_mode="HTML", reply_markup=m)
 
 
 def request_rating(o):
@@ -1077,9 +1207,43 @@ def pid_by_name(name):
     return next((k for k, v in DATA["products"].items() if v["name"] == name), None)
 
 
-def gift_text():
-    g = (DATA["settings"].get("first_gift") or "").strip()
+def gift_rules():
+    return DATA["settings"].get("gift_rules") or []
+
+
+def gifts_for(first, amount):
+    """כל המתנות שמגיעות להזמנה: לפי לקוח חדש וסכום."""
+    return [r["gift"] for r in gift_rules()
+            if (r.get("who") == "all" or first) and amount >= int(r.get("min", 0) or 0)]
+
+
+def gift_hint(first, amount):
+    """רמז מכירתי: כמה חסר כדי לקבל מתנה נוספת."""
+    nxt = [r for r in gift_rules() if (r.get("who") == "all" or first) and amount < int(r.get("min", 0) or 0)]
+    if not nxt:
+        return ""
+    r = min(nxt, key=lambda x: int(x["min"]))
+    return f"💡 עוד {int(r['min']) - amount}₪ ותקבלו מתנה: {r['gift']}"
+
+
+def rule_text(r):
+    who = "לקוח חדש בהזמנה ראשונה" if r.get("who") == "new" else "כל לקוח"
+    cond = f", קנייה מעל {int(r['min'])}₪" if int(r.get("min", 0) or 0) else ", בלי מינימום"
+    return f"{who}{cond} ⟵ {r['gift']}"
+
+
+def gift_lines(gifts):
+    return "".join(f"\n🎁 מתנה: {esc(g)}" for g in gifts)
+
+
+def _opt_text(key):
+    g = (DATA["settings"].get(key) or "").strip()
     return "" if g in ("", "-") else g
+
+
+def promo_text():
+    """הודעה שכל לקוח חדש מקבל כשהוא נכנס לבוט."""
+    return _opt_text("welcome_promo")
 
 
 def pricing(u, gross):
@@ -1101,15 +1265,21 @@ def pricing_lines(pr):
             s += f"\n🤝 הנחת חבר מביא חבר: −{pr['welcome']}₪"
         if pr["credit"]:
             s += f"\n💳 קרדיט מהפניית חבר: −{pr['credit']}₪"
-    if pr["first"] and gift_text():
-        s += f"\n🎁 מתנה בהזמנה הראשונה: {esc(gift_text())}"
+    s += gift_lines(gifts_for(pr["first"], pr["final"]))
+    hint = gift_hint(pr["first"], pr["final"])
+    if hint:
+        s += f"\n{esc(hint)}"
     return s
 
 
 def gift_line(u):
     s = ""
-    if gift_text():
-        s += f"\n\n🎁 מתנה בהזמנה הראשונה: {esc(gift_text())}"
+    news = [r for r in gift_rules() if r.get("who") == "new"]
+    if news:
+        s += "\n"
+        for r in news:
+            cond = f" (בקנייה מעל {int(r['min'])}₪)" if int(r.get("min", 0) or 0) else ""
+            s += f"\n🎁 מתנה בהזמנה הראשונה: {esc(r['gift'])}{cond}"
     if u.get("ref"):
         s += f"\n🤝 ובגלל שהגעתם דרך חבר — {DATA['settings'].get('referral_amount', 50)}₪ הנחה על ההזמנה הראשונה!"
     return s
@@ -1141,14 +1311,15 @@ KIND_LABEL = {"photo": "📷 תמונה", "voice": "🎤 הודעה קולית",
               "contact": "👤 איש קשר"}
 
 
-def chat_log(uid, direction, kind="text", text="", fid=None):
+def chat_log(uid, direction, kind="text", text="", fid=None, tgid=None):
     """שומר הודעה בהיסטוריית הצ'אט של הלקוח (לאפליקציית הצ'אטים)."""
     try:
         with LOCK:
             DATA["meta"]["chat_seq"] = DATA["meta"].get("chat_seq", 0) + 1
             lst = DATA["chats"].setdefault(str(uid), [])
             lst.append({"i": DATA["meta"]["chat_seq"], "ts": time.time(), "d": direction, "k": kind,
-                        "x": (text or "")[:1500], "f": fid})
+                        "x": (text or "")[:1500], "f": fid,
+                        "m": tgid if isinstance(tgid, int) else None})
             if len(lst) > CHAT_KEEP:
                 del lst[:len(lst) - CHAT_KEEP]
             save_data()
@@ -1169,7 +1340,7 @@ def msg_fields(m):
 
 
 def forward_customer_message(m, u):
-    chat_log(u["id"], "c", *msg_fields(m))
+    chat_log(u["id"], "c", *msg_fields(m), tgid=getattr(m, "message_id", None))
     header = (f"💬 <b>{esc(user_name(u))}</b>" + (f" (@{esc(u['username'])})" if u.get("username") else "") +
               f"\n🆔 <code>{u['id']}</code>")
 
@@ -1199,7 +1370,7 @@ def home_markup(more_from=None):
         it = by_id.get(mid)
         return btn(it["title"], f"menu_{mid}") if it else None
 
-    for row in (("cart", "orders"), ("deals", "featured"), ("rep", "invite")):
+    for row in (("cart", "orders"), ("deals", "featured"), ("rep", "invite"), ("reviews",)):
         btns = [x for x in (b(i) for i in row) if x]
         if btns:
             m.row(*btns)
@@ -1244,6 +1415,8 @@ def run_menu_item(uid, item):
         start_rep(uid)
     elif kind == "invite":
         send_invite(uid)
+    elif kind == "reviews":
+        show_reviews(uid)
     else:
         safe_send(uid, item.get("text") or "—")
 
@@ -1252,6 +1425,9 @@ def handle_pending_input(m, u, kind):
     uid = u["id"]
     text = (m.text or "").strip()
     pending_input.pop(uid, None)
+    if str(kind).startswith("review:"):
+        handle_review_text(u, kind, text)
+        return
     if kind == "note":
         drafts.setdefault(uid, {})["note"] = text[:300]
     elif kind == "addr":
@@ -1302,7 +1478,7 @@ def route_customer(m, u):
 # =====================================================================
 def admin_order_text(o):
     u = get_user(o["user_id"]) or {"id": o["user_id"]}
-    lines = [f"• {esc(i['name'])} ×{i['qty']} — {i['price'] * i['qty']}₪" for i in o["items"]]
+    lines = [order_line(i) for i in o["items"]]
     uname = f"@{esc(u['username'])}" if u.get("username") else "אין שם משתמש"
     extra = ""
     if o.get("note"):
@@ -1313,8 +1489,10 @@ def admin_order_text(o):
         extra += f"\n{'⭐' * o['rating']}"
     if o.get("discount"):
         extra += f"\n🏷️ ניתנה הנחה: {o['discount']}₪ (לפני: {o.get('gross', o['total'] + o['discount'])}₪)"
-    if o.get("first") and gift_text():
-        extra += f"\n🎁 הזמנה ראשונה — לצרף מתנה: {esc(gift_text())}"
+    if o.get("gifts"):
+        extra += "\n🎁 <b>לצרף מתנה:</b> " + esc(", ".join(o["gifts"]))
+    if any(i.get("ptext") for i in o["items"]):
+        extra += "\n📌 <b>יש מוצר במחיר לתיאום — לסכם מחיר עם הלקוח</b>"
     return (
         f"🧾 <b>הזמנה #{o['id']}</b> — <b>{esc(o['status'])}</b>\n"
         f"🕐 {now_str(o['created'])}\n\n"
@@ -1359,8 +1537,10 @@ def courier_text(o):
         + "\n".join(lines) + "\n\n"
         f"💰 <b>לגבות במזומן: {o['total']}₪</b>"
     )
-    if o.get("first") and gift_text():
-        text += f"\n🎁 לצרף מתנה: {esc(gift_text())}"
+    if o.get("gifts"):
+        text += "\n🎁 לצרף מתנה: " + esc(", ".join(o["gifts"]))
+    if any(i.get("ptext") for i in o["items"]):
+        text += "\n📌 יש מוצר במחיר לתיאום — לתאם סכום מול המנהל"
     if o.get("note"):
         text += f"\n📝 {esc(o['note'])}"
     return text
@@ -1457,12 +1637,62 @@ def dashboard_text(days=0):
     return text
 
 
+def bc_recipients():
+    return [int(uid) for uid, u in DATA["users"].items()
+            if u.get("status") == "active" and not u.get("blocked") and str(uid) != ADMIN_KEY]
+
+
+def bc_preview(chat_id, m):
+    admin_state["tmp"] = {"bc_mid": m.message_id}
+    admin_state["state"] = None
+    n = len(bc_recipients())
+    try:
+        bot.copy_message(chat_id, chat_id, m.message_id)
+    except Exception as e:
+        print("תצוגה מקדימה נכשלה:", e)
+    kb = types.InlineKeyboardMarkup()
+    kb.row(btn(f"✅ שלח ל-{n} לקוחות", "bc_go"))
+    kb.row(btn("❌ ביטול", "bc_cancel"))
+    safe_send(chat_id, "👆 כך ההודעה תיראה ללקוחות. לשלוח?", reply_markup=kb)
+
+
+def bc_run(admin_chat, mid):
+    sent = failed = 0
+    for uid in bc_recipients():
+        try:
+            bot.copy_message(uid, admin_chat, mid)
+            sent += 1
+        except Exception as e:
+            failed += 1
+            print("שידור נכשל ללקוח", uid, e)
+        time.sleep(0.06)
+    safe_send(admin_chat, f"📣 השידור הסתיים: נשלח ל-{sent} לקוחות"
+              + (f", נכשל ל-{failed} (כנראה חסמו את הבוט)" if failed else "") + " ✅")
+
+
+def show_gift_rules(chat_id):
+    rules = gift_rules()
+    m = types.InlineKeyboardMarkup()
+    if rules:
+        text = "🎁 <b>חוקי המתנות</b>\nכל חוק שמתקיים מצורף להזמנה אוטומטית:\n\n"
+        for i, r in enumerate(rules):
+            text += f"{i + 1}. {esc(rule_text(r))}\n"
+            m.row(btn(f"🗑️ מחק חוק {i + 1}", f"gr_del_{i}"))
+    else:
+        text = "🎁 <b>חוקי המתנות</b>\nאין חוקים כרגע — אף אחד לא מקבל מתנה."
+    text += "\n💡 הלקוח רואה גם כמה חסר לו כדי לקבל מתנה נוספת."
+    m.row(btn("➕ הוסף חוק מתנה", "gr_add"))
+    safe_send(chat_id, text, reply_markup=m, parse_mode="HTML")
+
+
 def dashboard_markup():
     m = types.InlineKeyboardMarkup()
     m.row(btn("היום", "dash_0"), btn("7 ימים", "dash_7"), btn("30 ימים", "dash_30"))
     m.row(btn("🔒 סגור את העסק" if is_open() else "🔓 פתח את העסק", "open_toggle"))
     m.row(btn("✏️ הודעת סגירה", "closedmsg"), btn("✏️ הודעת 'בדרך'", "etamsg"))
-    m.row(btn("🎁 מתנת הזמנה ראשונה", "firstgift"), btn("🤝 סכום הפניה", "refamount"))
+    m.row(btn("🎁 מתנות וחוקים", "gifts"), btn("🤝 סכום הפניה", "refamount"))
+    m.row(btn("🎉 הודעה ללקוחות חדשים", "welcomepromo"))
+    m.row(btn("📣 שידור ללקוחות", "bc_start"), btn("⭐ ביקורות", "reviews"))
     m.row(btn("💾 גיבוי עכשיו", "backup_now"))
     return m
 
@@ -1561,8 +1791,10 @@ def admin_products_markup():
         star = "⭐ " if p.get("featured") else ""
         m.add(btn(f"{star}{p['name']} — {price_label(p)} • מלאי {stock}", "noop"))
         m.row(btn("✏️ שם", f"editname_{pid}"), btn("💰 מחיר", f"editprice_{pid}"), btn("📦 מלאי", f"pstock_{pid}"))
-        m.row(btn("🖼️ תמונה", f"pphoto_{pid}"), btn("📝 תיאור", f"pdesc_{pid}"),
-              btn("☆ נבחר" if not p.get("featured") else "⭐ הסר", f"pfeat_{pid}"))
+        m.row(btn("🖼️ תמונה", f"pphoto_{pid}"),
+              btn("🎬 הסר סרטון", f"pvdel_{pid}") if p.get("video") else btn("🎬 סרטון", f"pvideo_{pid}"),
+              btn("📝 תיאור", f"pdesc_{pid}"))
+        m.row(btn("☆ נבחר" if not p.get("featured") else "⭐ הסר", f"pfeat_{pid}"))
         m.row(btn("❌ כבה מבצע" if p.get("on_deal") else "🔥 מבצע", f"dealoff_{pid}" if p.get("on_deal") else f"dealon_{pid}"),
               btn("🗑️ מחק", f"pdel_{pid}"))
     m.add(btn("➕ הוסף מוצר", "addproduct"))
@@ -1665,14 +1897,18 @@ def handle_admin_state(m):
         safe_send(cid, "✅ השם עודכן", reply_markup=admin_products_markup())
     elif st.startswith("editprice:") or st.startswith("dealprice:"):
         kind, pid = st.split(":", 1)
-        try:
-            val = int(text)
-        except ValueError:
-            safe_send(cid, "צריך לשלוח מספר בלבד, נסה שוב (או /cancel):")
+        mode, val = parse_price(text)
+        if kind == "dealprice" and mode != "num":
+            safe_send(cid, "מחיר מבצע צריך להיות מספר. נסה שוב (או /cancel):")
             return
         if pid in DATA["products"]:
             if kind == "editprice":
-                DATA["products"][pid]["price"] = val
+                if mode == "num":
+                    DATA["products"][pid]["price"] = val
+                    DATA["products"][pid].pop("price_text", None)
+                else:
+                    DATA["products"][pid]["price"] = 0
+                    DATA["products"][pid]["price_text"] = val
             else:
                 DATA["products"][pid]["deal_price"] = val
                 DATA["products"][pid]["on_deal"] = True
@@ -1697,11 +1933,27 @@ def handle_admin_state(m):
             save_data()
         admin_state["state"] = None
         safe_send(cid, "✅ התיאור עודכן", reply_markup=admin_products_markup())
-    elif st == "firstgift":
-        DATA["settings"]["first_gift"] = text
+    elif st == "welcomepromo":
+        DATA["settings"]["welcome_promo"] = "" if text == "-" else text[:600]
         save_data()
         admin_state["state"] = None
-        safe_send(cid, "✅ המתנה עודכנה" if text != "-" else "✅ המתנה בוטלה")
+        safe_send(cid, "✅ בוטל" if text == "-" else "✅ נשמר. כך זה יופיע ללקוחות:\n\n" + text[:600])
+    elif st == "gr_min":
+        mode, val = parse_price(text)
+        if mode != "num":
+            safe_send(cid, "שלח מספר בלבד (0 = בלי מינימום). או /cancel")
+            return
+        tmp["gr_min"] = val
+        admin_state["state"] = "gr_gift"
+        safe_send(cid, "מה המתנה? (למשל: שתיל מתנה / משלוח חינם / 10% הנחה בפעם הבאה)")
+    elif st == "gr_gift":
+        with LOCK:
+            DATA["settings"].setdefault("gift_rules", []).append(
+                {"who": tmp.get("gr_who", "all"), "min": int(tmp.get("gr_min", 0)), "gift": text[:200]})
+            save_data()
+        admin_state["state"] = None
+        safe_send(cid, "✅ נוסף חוק מתנה:\n" + rule_text(DATA["settings"]["gift_rules"][-1]))
+        show_gift_rules(cid)
     elif st == "refamount":
         try:
             v = int(text)
@@ -1727,20 +1979,20 @@ def handle_admin_state(m):
     elif st == "np_name":
         tmp["name"] = text
         admin_state["state"] = "np_price"
-        safe_send(cid, "מחיר המוצר (מספר):")
+        safe_send(cid, "מחיר המוצר. אפשר מספר (45), או כל טקסט שתרצה (למשל: החל מ-30₪, לפי גודל, מחיר לתיאום):")
     elif st == "np_price":
-        try:
-            tmp["price"] = int(text)
-        except ValueError:
-            safe_send(cid, "צריך מספר, נסה שוב:")
-            return
+        mode, val = parse_price(text)
+        tmp["price"] = val if mode == "num" else 0
+        tmp["price_text"] = val if mode == "text" else None
         with LOCK:
             pid = f"p{DATA['next_product_num']}"
             DATA["next_product_num"] += 1
             DATA["products"][pid] = {
                 "name": tmp["name"], "price": tmp["price"], "category": "כללי",
-                "on_deal": False, "deal_price": None, "stock": None, "photo": None, "desc": "", "featured": False,
+                "on_deal": False, "deal_price": None, "stock": None, "photo": None, "video": None, "desc": "", "featured": False,
             }
+            if tmp.get("price_text"):
+                DATA["products"][pid]["price_text"] = tmp["price_text"]
             save_data()
         admin_state["state"] = None
         safe_send(cid, f"✅ המוצר {tmp['name']} נוסף. אפשר להוסיף לו עכשיו תמונה, תיאור ומלאי:",
@@ -1779,8 +2031,8 @@ def handle_admin_state(m):
 
 def relay_admin_to_customer(m, uid):
     try:
-        bot.copy_message(uid, m.chat.id, m.message_id)
-        chat_log(uid, "a", *msg_fields(m))
+        res = bot.copy_message(uid, m.chat.id, m.message_id)
+        chat_log(uid, "a", *msg_fields(m), tgid=getattr(res, "message_id", None))
         bot.send_message(m.chat.id, "נשלח ללקוח ✅")
     except Exception as e:
         print("שליחה ללקוח נכשלה:", e)
@@ -1819,6 +2071,22 @@ def route_admin(m):
             save_data()
         admin_state["state"] = None
         safe_send(chat_id, "✅ התמונה נשמרה", reply_markup=admin_products_markup())
+        return
+
+    if st == "bc_msg" and not text.startswith("/") and text not in ADMIN_BUTTONS:
+        bc_preview(chat_id, m)
+        return
+
+    if st.startswith("pvideo:") and not text.startswith("/") and text not in ADMIN_BUTTONS:
+        if m.content_type == "video":
+            pid = st.split(":", 1)[1]
+            if pid in DATA["products"]:
+                DATA["products"][pid]["video"] = m.video.file_id
+                save_data()
+            admin_state["state"] = None
+            safe_send(chat_id, "✅ הסרטון נשמר. הלקוח יראה כפתור 🎬 בכרטיס המוצר", reply_markup=admin_products_markup())
+        else:
+            safe_send(chat_id, "צריך לשלוח סרטון (לא תמונה או קובץ). נסה שוב, או /cancel")
         return
 
     is_cmd = text.startswith("/") or text in ADMIN_BUTTONS
@@ -1883,8 +2151,8 @@ def on_message(m):
         print("שגיאה בטיפול בהודעה:", repr(e))
 
 
-CUSTOMER_EXACT = {"cart", "clearcart", "checkout", "confirm_order", "browse", "ck_note", "ck_addr", "ck_phone", "backcart"}
-CUSTOMER_PREFIX = ("add_", "cq_", "cat_", "rate_", "reorder_", "menu_")
+CUSTOMER_EXACT = {"rv_skip", "cart", "clearcart", "checkout", "confirm_order", "browse", "ck_note", "ck_addr", "ck_phone", "backcart"}
+CUSTOMER_PREFIX = ("pv_", "add_", "cq_", "cat_", "rate_", "reorder_", "menu_")
 
 
 def handle_customer_callback(call, data):
@@ -1893,6 +2161,26 @@ def handle_customer_callback(call, data):
     u = get_user(chat_id)
     if not u or u["status"] != "active" or u.get("blocked"):
         answer(call, "לא זמין כרגע")
+        return
+
+    if data == "rv_skip":
+        if str(pending_input.get(chat_id, "")).startswith("review:"):
+            pending_input.pop(chat_id, None)
+        answer(call, "בסדר, תודה! 💙")
+        return
+
+    if data.startswith("pv_"):
+        p = DATA["products"].get(data[3:])
+        answer(call)
+        if p and p.get("video"):
+            mk_ = types.InlineKeyboardMarkup()
+            if not (p.get("stock") is not None and p["stock"] <= 0):
+                mk_.add(btn("➕ הוסף לעגלה", f"add_{data[3:]}"))
+            try:
+                bot.send_video(chat_id, p["video"], caption=f"🎬 {p['name']}", reply_markup=mk_)
+            except Exception as e:
+                print("שליחת סרטון נכשלה:", e)
+                safe_send(chat_id, "לא הצלחנו לשלוח את הסרטון כרגע 🙏")
         return
 
     if data.startswith("menu_"):
@@ -2050,6 +2338,10 @@ def handle_customer_callback(call, data):
 
         send_with_fallback(ADMIN_CHAT_ID, f"{'⭐' * n} דירוג {n}/5 להזמנה #{o['id']} מאת {esc(user_name(u))}"
                            + ("\n⚠️ דירוג נמוך — כדאי ליצור קשר" if n <= 3 else ""), mk, parse_mode="HTML")
+        pending_input[chat_id] = f"review:{o['id']}:{n}"
+        sk = types.InlineKeyboardMarkup()
+        sk.row(btn("⏭️ דלג", "rv_skip"))
+        safe_send(chat_id, "✍️ רוצים להוסיף כמה מילים? שלחו עכשיו הודעה קצרה, והיא תוצג ללקוחות אחרי אישור.", reply_markup=sk)
         return
     answer(call)
 
@@ -2127,11 +2419,106 @@ def on_callback(call):
             safe_send(chat_id, "שלח את ההודעה שהלקוח יקבל כשההזמנה בדרך (אפשר לכתוב {id} במקום מספר ההזמנה).\nההודעה הנוכחית:\n\n" +
                       (DATA["settings"].get("eta_msg") or DEFAULT_ETA_MSG))
             return
-        if data == "firstgift":
-            admin_state["state"] = "firstgift"
+        if data == "reviews":
             answer(call)
-            safe_send(chat_id, "שלח מה תהיה המתנה בהזמנה הראשונה (למשל: צמח מיני במתנה 🌱). '-' לביטול.\nכרגע: " +
-                      (gift_text() or "אין"))
+            show_reviews_admin(chat_id)
+            return
+        if data.startswith(("rv_ok_", "rv_del_")):
+            try:
+                rid = int(data.split("_")[2])
+            except (IndexError, ValueError):
+                answer(call)
+                return
+            r = next((x for x in DATA["reviews"] if x["id"] == rid), None)
+            if not r:
+                answer(call, "הביקורת כבר לא קיימת")
+                return
+            with LOCK:
+                if data.startswith("rv_ok_"):
+                    r["status"] = "ok"
+                else:
+                    DATA["reviews"] = [x for x in DATA["reviews"] if x["id"] != rid]
+                save_data()
+            answer(call, "אושרה ✅ — תוצג ללקוחות" if data.startswith("rv_ok_") else "נמחקה 🗑️")
+            try:
+                bot.edit_message_reply_markup(chat_id, mid, reply_markup=None)
+            except Exception:
+                pass
+            return
+        if data == "bc_start":
+            answer(call)
+            admin_state["state"] = "bc_msg"
+            admin_state["tmp"] = {}
+            safe_send(chat_id, f"📣 <b>שידור לכל הלקוחות</b> ({len(bc_recipients())} לקוחות פעילים)\n\n"
+                               "שלח עכשיו את ההודעה: טקסט, או תמונה/סרטון עם כיתוב.\n"
+                               "לפני השליחה תראה איך זה ייראה ותאשר. /cancel לביטול.", parse_mode="HTML")
+            return
+        if data == "bc_cancel":
+            admin_state["tmp"] = {}
+            answer(call, "בוטל")
+            try:
+                bot.edit_message_reply_markup(chat_id, mid, reply_markup=None)
+            except Exception:
+                pass
+            return
+        if data == "bc_go":
+            bmid = (admin_state.get("tmp") or {}).get("bc_mid")
+            if not bmid:
+                answer(call, "אין הודעה לשידור", True)
+                return
+            admin_state["tmp"] = {}
+            answer(call, "השידור התחיל 📣")
+            try:
+                bot.edit_message_reply_markup(chat_id, mid, reply_markup=None)
+            except Exception:
+                pass
+            threading.Thread(target=bc_run, args=(chat_id, bmid), daemon=True).start()
+            return
+        if data.startswith("pvdel_"):
+            p = DATA["products"].get(data[6:])
+            if p:
+                p["video"] = None
+                save_data()
+            answer(call, "הסרטון הוסר")
+            try:
+                bot.edit_message_reply_markup(chat_id, mid, reply_markup=admin_products_markup())
+            except Exception:
+                pass
+            return
+        if data == "welcomepromo":
+            admin_state["state"] = data
+            answer(call)
+            safe_send(chat_id, "🎉 שלח את ההודעה שכל לקוח חדש יקבל כשהוא נכנס לבוט (למשל: ברוכים הבאים! לקוחות חדשים מקבלים מתנה 🌱).\n"
+                               "'-' לביטול.\nכרגע: " + (promo_text() or "אין"))
+            return
+        if data == "gifts":
+            answer(call)
+            show_gift_rules(chat_id)
+            return
+        if data == "gr_add":
+            answer(call)
+            admin_state["state"] = None
+            m = types.InlineKeyboardMarkup()
+            m.row(btn("👋 ללקוח חדש (הזמנה ראשונה)", "gr_who_new"))
+            m.row(btn("👥 לכל לקוח, בכל הזמנה", "gr_who_all"))
+            safe_send(chat_id, "למי המתנה מיועדת?", reply_markup=m)
+            return
+        if data in ("gr_who_new", "gr_who_all"):
+            answer(call)
+            admin_state["tmp"] = {"gr_who": "new" if data == "gr_who_new" else "all"}
+            admin_state["state"] = "gr_min"
+            safe_send(chat_id, "מה סכום הקנייה המינימלי ב-₪ כדי לקבל את המתנה?\n(למשל 200. שלח 0 אם אין מינימום)")
+            return
+        if data.startswith("gr_del_"):
+            try:
+                i = int(data[7:])
+                with LOCK:
+                    DATA["settings"]["gift_rules"].pop(i)
+                    save_data()
+                answer(call, "החוק נמחק ✅")
+            except (ValueError, IndexError):
+                answer(call, "לא נמצא")
+            show_gift_rules(chat_id)
             return
         if data == "refamount":
             admin_state["state"] = "refamount"
@@ -2304,19 +2691,19 @@ def on_callback(call):
             return
 
         # מוצרים
-        if data.startswith(("editname_", "editprice_", "dealon_", "pstock_", "pdesc_", "pphoto_")):
+        if data.startswith(("editname_", "editprice_", "dealon_", "pstock_", "pdesc_", "pphoto_", "pvideo_")):
             kind, pid = data.split("_", 1)
             if pid not in DATA["products"]:
                 answer(call, "המוצר לא נמצא")
                 return
             state_name = {"editname": "editname", "editprice": "editprice", "dealon": "dealprice",
-                          "pstock": "pstock", "pdesc": "pdesc", "pphoto": "pphoto"}[kind]
+                          "pstock": "pstock", "pdesc": "pdesc", "pphoto": "pphoto", "pvideo": "pvideo"}[kind]
             admin_state["state"] = f"{state_name}:{pid}"
             answer(call)
             prompts = {
-                "editname": "שלח שם חדש", "editprice": "שלח מחיר חדש (מספר)", "dealon": "שלח מחיר מבצע (מספר)",
+                "editname": "שלח שם חדש", "editprice": "שלח מחיר חדש: מספר (45) או כל טקסט (למשל: החל מ-30₪, לפי גודל)", "dealon": "שלח מחיר מבצע (מספר)",
                 "pstock": "שלח כמות במלאי (מספר, 0 = אזל, '-' = ללא הגבלה)",
-                "pdesc": "שלח תיאור קצר למוצר ('-' למחיקה)", "pphoto": "שלח עכשיו תמונה של המוצר 📷",
+                "pdesc": "שלח תיאור קצר למוצר ('-' למחיקה)", "pphoto": "שלח עכשיו תמונה של המוצר 📷", "pvideo": "שלח עכשיו סרטון קצר של המוצר 🎬",
             }
             safe_send(chat_id, f"{prompts[kind]} עבור {DATA['products'][pid]['name']}:")
             return
@@ -2604,7 +2991,7 @@ def api_sendphoto(uid, data, caption):
         fid = sent.photo[-1].file_id
     except Exception:
         pass
-    chat_log(uid, "a", "photo", caption or "", fid)
+    chat_log(uid, "a", "photo", caption or "", fid, tgid=getattr(sent, "message_id", None))
     return True, ""
 
 
@@ -2616,11 +3003,31 @@ def api_send(uid, text):
     if not text:
         return False, "הודעה ריקה"
     try:
-        bot.send_message(int(uid), text[:3500])
+        sent = bot.send_message(int(uid), text[:3500])
     except Exception as e:
         print("שליחה מהאפליקציה נכשלה:", e)
         return False, "לא הצלחתי לשלוח (אולי הלקוח חסם את הבוט)"
-    chat_log(uid, "a", "text", text[:3500])
+    chat_log(uid, "a", "text", text[:3500], tgid=getattr(sent, "message_id", None))
+    return True, ""
+
+
+def api_delete(uid, i, everyone):
+    with LOCK:
+        msg = next((x for x in (DATA["chats"].get(str(uid)) or []) if x["i"] == i), None)
+    if not msg:
+        return False, "ההודעה לא נמצאה"
+    if everyone:
+        if not msg.get("m"):
+            return False, "את ההודעה הזו אי אפשר למחוק אצל הלקוח, אפשר רק מהאפליקציה"
+        try:
+            bot.delete_message(int(uid), msg["m"])
+        except Exception as e:
+            print("מחיקת הודעה אצל הלקוח נכשלה:", e)
+            return False, "טלגרם לא מאפשר למחוק אותה אצל הלקוח (עברו יותר מ-48 שעות או שכבר נמחקה)"
+    with LOCK:
+        lst = DATA["chats"].get(str(uid)) or []
+        DATA["chats"][str(uid)] = [x for x in lst if x["i"] != i]
+        save_data()
     return True, ""
 
 
@@ -2797,6 +3204,13 @@ class AppHandler(BaseHTTPRequestHandler):
             elif p == "/api/quick":
                 api_quick_save(body.get("list") if isinstance(body.get("list"), list) else [])
                 self._json(200, {"ok": True})
+            elif p == "/api/delete":
+                try:
+                    mi = int(body.get("i"))
+                except (TypeError, ValueError):
+                    mi = -1
+                ok, err = api_delete(str(body.get("uid", "")), mi, bool(body.get("everyone")))
+                self._json(200, {"ok": True}) if ok else self._json(400, {"error": err})
             elif p == "/api/logout":
                 tok = self._token(q)
                 with LOCK:
@@ -2856,72 +3270,84 @@ APP_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Heebo:wght@500;700;900&display=swap">
 <title>צ'אטים</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
+:root{--bg:#0b0b0d;--panel:#17171c;--ink:#f5f5ef;--mute:#8f8f9a;--lime:#c6ff00;--pink:#ff2e93;--cyan:#00e5ff;--line:#2b2b33;--tape:#ffe600}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-html,body{height:100%;font-family:system-ui,-apple-system,"Segoe UI",Arial,sans-serif;background:#111b21;color:#111}
-.screen{position:fixed;inset:0;display:flex;flex-direction:column;background:#fff}
+html,body{height:100%;font-family:"Heebo",system-ui,-apple-system,"Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--ink)}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column;
+  background:
+   radial-gradient(520px 320px at 0% 0%,#ff2e9322,transparent 70%),
+   radial-gradient(520px 360px at 100% 100%,#c6ff0018,transparent 70%),
+   repeating-linear-gradient(135deg,#ffffff06 0 2px,transparent 2px 14px),var(--bg)}
 .hidden{display:none!important}
-.bar{background:#008069;color:#fff;padding:10px 12px;display:flex;align-items:center;gap:10px;min-height:56px}
-.bar h1{font-size:19px;flex:1;font-weight:600}
-.bar .sub{font-size:12px;opacity:.85}
-.ib{background:none;border:0;color:#fff;font-size:22px;padding:6px 8px;border-radius:50%;cursor:pointer}
-.av{width:42px;height:42px;border-radius:50%;background:#dfe5e7;color:#54656f;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex:none}
-#login{align-items:center;justify-content:center;background:#f0f2f5;padding:24px;gap:12px;text-align:center}
-#login .card{background:#fff;border-radius:16px;padding:24px;width:100%;max-width:360px;box-shadow:0 2px 12px #0002;display:flex;flex-direction:column;gap:12px}
-#login h2{color:#008069}
-input,textarea{font:inherit;border:1px solid #d1d7db;border-radius:10px;padding:11px 12px;width:100%;outline:none;background:#fff}
-.btn{background:#008069;color:#fff;border:0;border-radius:10px;padding:12px;font:inherit;font-weight:600;cursor:pointer}
+.bar{background:#000;color:var(--ink);padding:10px 12px;display:flex;align-items:center;gap:10px;min-height:60px;border-bottom:3px solid var(--lime);box-shadow:0 4px 0 var(--pink)}
+.bar h1{font-size:23px;flex:1;font-weight:900;letter-spacing:.5px;color:var(--lime);text-shadow:0 0 12px #c6ff0099,2px 2px 0 var(--pink);transform:rotate(-1.2deg)}
+.bar .sub{font-size:12px;color:var(--cyan);font-weight:600}
+.ib{background:#111;border:2px solid var(--line);color:var(--ink);font-size:20px;padding:5px 9px;border-radius:10px;cursor:pointer;box-shadow:2px 2px 0 #000}
+.ib:active{transform:translate(2px,2px);box-shadow:none}
+.av{width:44px;height:44px;border-radius:50%;background:#000;color:var(--lime);border:2.5px solid var(--lime);box-shadow:0 0 10px #c6ff0066,3px 3px 0 var(--pink);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:19px;flex:none}
+#login{align-items:center;justify-content:center;padding:24px;gap:12px;text-align:center}
+#login .card{background:#000;border:3px solid var(--lime);border-radius:6px;padding:26px 22px;width:100%;max-width:360px;box-shadow:8px 8px 0 var(--pink);display:flex;flex-direction:column;gap:14px;transform:rotate(-1deg)}
+#login h2{color:var(--lime);font-weight:900;font-size:26px;text-shadow:0 0 14px #c6ff0088}
+input,textarea{font:inherit;color:var(--ink);border:2px solid var(--line);border-radius:12px;padding:11px 13px;width:100%;outline:none;background:#101014}
+input:focus,textarea:focus{border-color:var(--lime);box-shadow:0 0 0 3px #c6ff0033}
+::placeholder{color:#6b6b75}
+.btn{background:var(--lime);color:#000;border:2.5px solid #000;border-radius:10px;padding:12px;font:inherit;font-weight:900;font-size:16px;cursor:pointer;box-shadow:4px 4px 0 var(--pink);text-transform:uppercase}
+.btn:active{transform:translate(3px,3px);box-shadow:1px 1px 0 var(--pink)}
 .btn:disabled{opacity:.5}
-.err{color:#c62828;font-size:14px;min-height:18px}
-.search{padding:8px 10px;background:#fff;border-bottom:1px solid #eee}
-.search input{background:#f0f2f5;border:0;border-radius:20px}
-#ul{flex:1;overflow-y:auto}
-.row{display:flex;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid #f0f2f5;cursor:pointer}
-.row:active{background:#f5f6f6}
+.err{color:var(--pink);font-size:14px;min-height:18px;font-weight:700}
+.search{padding:10px 12px;background:transparent}
+.search input{background:#000;border:2px solid var(--line);border-radius:30px;padding:10px 16px}
+#ul{flex:1;overflow-y:auto;padding:4px 0 16px}
+.row{display:flex;align-items:center;gap:12px;padding:11px 13px;margin:9px 12px;background:var(--panel);border:2px solid var(--line);border-radius:14px;box-shadow:4px 4px 0 #000;cursor:pointer}
+.row:active{transform:translate(3px,3px);box-shadow:1px 1px 0 #000}
+.row.hot{border-color:var(--lime);box-shadow:4px 4px 0 var(--pink)}
 .row .mid{flex:1;min-width:0}
-.row .nm{font-weight:600;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.row .lm{color:#667781;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
-.row .end{display:flex;flex-direction:column;align-items:flex-end;gap:5px;font-size:12px;color:#667781}
-.row .end.un{color:#00a884}
-.badge{background:#25d366;color:#fff;border-radius:11px;min-width:22px;height:22px;padding:0 6px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
-.empty{padding:40px 20px;text-align:center;color:#667781}
-#chat{background:#efeae2}
-#info{background:#fff;border-bottom:1px solid #ddd;padding:12px 16px;font-size:14px;line-height:1.7;max-height:48vh;overflow-y:auto}
-#info b{color:#54656f}
-#info a.btn{display:inline-block;margin-top:6px;text-decoration:none;padding:8px 14px;font-size:14px}
-#msgs{flex:1;overflow-y:auto;padding:10px 10px 6px;display:flex;flex-direction:column;gap:3px;background:#efeae2}
-.day{align-self:center;background:#fff;color:#54656f;font-size:12px;padding:4px 12px;border-radius:8px;margin:8px 0;box-shadow:0 1px 1px #0001}
-.b{max-width:82%;padding:6px 9px 4px;border-radius:9px;font-size:15.5px;line-height:1.4;box-shadow:0 1px 1px #0002;word-wrap:break-word;overflow-wrap:anywhere;white-space:pre-wrap}
-.b.c{align-self:flex-start;background:#fff;border-top-right-radius:2px}
-.b.a{align-self:flex-end;background:#d9fdd3;border-top-left-radius:2px}
-.b img{display:block;max-width:100%;max-height:300px;border-radius:6px;margin-bottom:4px}
-.b .tm{display:block;text-align:left;font-size:11px;color:#667781;margin-top:2px}
-.b .lbl{color:#54656f;font-style:italic}
-#comp{background:#f0f2f5;padding:8px;display:flex;gap:8px;align-items:flex-end;padding-bottom:max(8px,env(safe-area-inset-bottom))}
-#comp textarea{border-radius:22px;border:0;max-height:120px;resize:none;height:44px}
-#send{width:46px;height:46px;border-radius:50%;background:#00a884;color:#fff;border:0;font-size:20px;flex:none;cursor:pointer}
+.row .nm{font-weight:900;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .lm{color:var(--mute);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.row .end{display:flex;flex-direction:column;align-items:flex-end;gap:6px;font-size:12px;color:var(--mute)}
+.row .end.un{color:var(--lime)}
+.badge{background:var(--pink);color:#fff;border-radius:6px;min-width:24px;height:24px;padding:0 7px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:900;box-shadow:0 0 10px #ff2e9399;transform:rotate(-4deg)}
+.empty{padding:40px 20px;text-align:center;color:var(--mute);font-weight:600}
+#info{background:#0e0e12cc;border-bottom:2px dashed var(--line);padding:12px 16px;font-size:14px;line-height:1.7;max-height:48vh;overflow-y:auto}
+#info b{color:var(--cyan)}
+#info a.btn{display:inline-block;margin-top:8px;text-decoration:none;padding:8px 14px;font-size:14px}
+#msgs{flex:1;overflow-y:auto;padding:12px 10px 8px;display:flex;flex-direction:column;gap:6px}
+.day{align-self:center;background:var(--tape);color:#000;font-size:12px;font-weight:900;padding:3px 16px;margin:10px 0;transform:rotate(-2deg);box-shadow:2px 2px 0 #000;clip-path:polygon(0 8%,3% 0,97% 0,100% 8%,98% 50%,100% 92%,97% 100%,3% 100%,0 92%,2% 50%)}
+.b{max-width:84%;padding:8px 11px 5px;border-radius:14px;font-size:15.5px;line-height:1.4;word-wrap:break-word;overflow-wrap:anywhere;white-space:pre-wrap;cursor:pointer}
+.b.c{align-self:flex-start;background:#1c1c22;color:var(--ink);border:2px solid var(--line);border-top-right-radius:3px;box-shadow:3px 3px 0 #000}
+.b.a{align-self:flex-end;background:var(--lime);color:#000;font-weight:600;border:2px solid #000;border-top-left-radius:3px;box-shadow:3px 3px 0 var(--pink)}
+.b img{display:block;max-width:100%;max-height:300px;border-radius:8px;margin-bottom:4px;border:2px solid #000}
+.b .tm{display:block;text-align:left;font-size:11px;opacity:.6;margin-top:2px;font-weight:700}
+.b .lbl{opacity:.75;font-style:italic}
+.tools{display:flex;gap:8px;padding:8px 10px 2px;background:#000;overflow-x:auto;border-top:3px solid var(--pink)}
+.chip{background:#000;color:var(--lime);border:2px solid var(--lime);border-radius:8px;padding:6px 12px;font:inherit;font-size:13.5px;font-weight:800;cursor:pointer;white-space:nowrap;box-shadow:2px 2px 0 var(--pink)}
+.chip:active{transform:translate(2px,2px);box-shadow:none}
+#comp{background:#000;padding:8px 10px;display:flex;gap:8px;align-items:flex-end;padding-bottom:max(10px,env(safe-area-inset-bottom))}
+#comp textarea{border-radius:22px;max-height:120px;resize:none;height:46px}
+#send{width:48px;height:48px;border-radius:50%;background:var(--lime);color:#000;border:2.5px solid #000;font-size:21px;font-weight:900;flex:none;cursor:pointer;box-shadow:3px 3px 0 var(--pink)}
+#send:active{transform:translate(2px,2px);box-shadow:none}
 #send:disabled{opacity:.5}
-.tools{display:flex;gap:6px;padding:6px 8px 0;background:#f0f2f5;overflow-x:auto}
-.chip{background:#fff;border:1px solid #d1d7db;border-radius:16px;padding:5px 11px;font:inherit;font-size:13.5px;cursor:pointer;white-space:nowrap}
-#sheet{position:fixed;inset:0;background:#0006;display:flex;align-items:flex-end;z-index:8}
-#sheet .box{background:#fff;width:100%;max-height:78vh;border-radius:16px 16px 0 0;display:flex;flex-direction:column}
-#sheet .hd{display:flex;align-items:center;padding:12px 16px;font-weight:700;border-bottom:1px solid #eee;gap:8px}
-#sheet .bd{overflow-y:auto;padding:4px 0 12px}
-.it{padding:12px 16px;border-bottom:1px solid #f0f2f5;display:flex;gap:10px;align-items:center}
+#sheet{position:fixed;inset:0;background:#000a;display:flex;align-items:flex-end;z-index:8}
+#sheet .box{background:#0f0f13;width:100%;max-height:78vh;border-radius:18px 18px 0 0;display:flex;flex-direction:column;border-top:4px solid var(--lime);box-shadow:0 -6px 0 var(--pink)}
+#sheet .hd{display:flex;align-items:center;padding:14px 16px;font-weight:900;font-size:17px;border-bottom:2px dashed var(--line);gap:8px;color:var(--lime)}
+#sheet .bd{overflow-y:auto;padding:4px 0 14px}
+.it{padding:13px 16px;border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center;cursor:pointer}
 .it .t{flex:1}
-.sm{background:#008069;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer}
-.sm.red{background:#c62828}.sm.gray{background:#667781}.sm:disabled{opacity:.5}
-.ord{border:1px solid #e3e6e8;border-radius:10px;padding:8px 10px;margin-top:8px}
-.ord .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
-#toast{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:9px 16px;border-radius:20px;font-size:14px;z-index:9;max-width:90%}
+.sm{background:var(--lime);color:#000;border:2px solid #000;border-radius:8px;padding:6px 13px;font:inherit;font-size:13px;font-weight:900;cursor:pointer;box-shadow:2px 2px 0 var(--pink)}
+.sm.red{background:var(--pink);color:#fff}.sm.gray{background:#2b2b33;color:var(--ink)}.sm:disabled{opacity:.5}
+.ord{border:2px solid var(--line);border-radius:10px;padding:9px 11px;margin-top:9px;background:#14141a}
+.ord .acts{display:flex;gap:7px;flex-wrap:wrap;margin-top:8px}
+#toast{position:fixed;bottom:90px;left:50%;transform:translateX(-50%) rotate(-1deg);background:var(--pink);color:#fff;padding:10px 18px;border-radius:6px;font-size:14px;font-weight:900;z-index:9;max-width:90%;box-shadow:4px 4px 0 #000}
 </style>
 </head>
 <body>
 <div id="login" class="screen hidden">
   <div class="card">
-    <h2>💬 צ'אטים — הבית של הדרדסים</h2>
+    <h2>🔥 הבית של הדרדסים</h2>
     <div style="color:#667781;font-size:14px">כניסה למנהל</div>
     <input id="pw" type="password" placeholder="סיסמה" autocomplete="current-password">
     <button class="btn" id="lbtn">כניסה</button>
@@ -2931,7 +3357,7 @@ input,textarea{font:inherit;border:1px solid #d1d7db;border-radius:10px;padding:
 </div>
 
 <div id="list" class="screen hidden">
-  <div class="bar"><h1>💬 צ'אטים</h1><button class="ib" id="logout" title="יציאה">🚪</button></div>
+  <div class="bar"><h1>🔥 צ'אטים</h1><button class="ib" id="logout" title="יציאה">🚪</button></div>
   <div class="search"><input id="q" placeholder="חיפוש לקוח…"></div>
   <div id="ul"></div>
 </div>
@@ -2967,7 +3393,7 @@ function $(id){return document.getElementById(id);}
 function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined&&txt!==null)e.textContent=txt;return e;}
 var token='';try{token=localStorage.getItem('zt')||'';}catch(e){}
 function setTok(t){token=t;try{localStorage.setItem('zt',t);}catch(e){}}
-var pollT=null,cur=null,lastI=0,lastDay='',chats=[],lastInfo='';
+var pollT=null,cur=null,lastI=0,lastDay='',chats=[],lastInfo='',seen={};
 function stopPolls(){if(pollT){clearInterval(pollT);pollT=null;}}
 function poll(fn,ms){stopPolls();pollT=setInterval(function(){if(!document.hidden)fn();},ms);}
 function show(id){['login','list','chat'].forEach(function(s){$(s).classList.toggle('hidden',s!==id);});}
@@ -3002,7 +3428,7 @@ function renderList(){
   var f=chats.filter(function(c){return !q||((c.name||'')+' '+(c.un||'')).toLowerCase().indexOf(q)>-1;});
   if(!f.length){ul.appendChild(el('div','empty','אין לקוחות להצגה'));return;}
   f.forEach(function(c){
-    var r=el('div','row'),av=el('div','av',ini(c.name)),mid=el('div','mid'),end=el('div','end'+(c.unread?' un':''));
+    var r=el('div','row'+(c.unread?' hot':'')),av=el('div','av',ini(c.name)),mid=el('div','mid'),end=el('div','end'+(c.unread?' un':''));
     mid.appendChild(el('div','nm',c.name+(c.blocked?' 🚫':'')));
     mid.appendChild(el('div','lm',c.last||'אין הודעות עדיין'));
     end.appendChild(el('div','',stamp(c.ts)));
@@ -3017,7 +3443,7 @@ $('logout').onclick=function(){try{api('/api/logout',{});}catch(e){}setTok('');s
 
 /* ---------- צ'אט ---------- */
 function openChat(c){
-  cur=c.id;lastI=0;lastDay='';lastInfo='';$('msgs').textContent='';$('info').classList.toggle('hidden',infoPref()==='0');
+  cur=c.id;lastI=0;lastDay='';lastInfo='';seen={};$('msgs').textContent='';$('info').classList.toggle('hidden',infoPref()==='0');
   $('cnm').textContent=c.name;$('csub').textContent=c.un?('\u2066@'+c.un+'\u2069'):'';$('cav').textContent=ini(c.name);
   show('chat');loadChat(true);poll(function(){loadChat(false);},2500);
 }
@@ -3036,6 +3462,7 @@ function loadChat(first){
 }
 var KL={photo:'📷 תמונה',voice:'🎤 הודעה קולית',sticker:'🏷️ סטיקר',document:'📎 קובץ',video:'🎬 וידאו',audio:'🎵 אודיו',video_note:'🎬 וידאו',location:'📍 מיקום',contact:'👤 איש קשר'};
 function addMsg(x){
+  if(seen[x.i])return;seen[x.i]=1;
   var m=$('msgs'),k=dkey(x.ts);
   if(k!==lastDay){lastDay=k;m.appendChild(el('div','day',dlabel(x.ts)));}
   var b=el('div','b '+(x.d==='a'?'a':'c'));
@@ -3044,7 +3471,22 @@ function addMsg(x){
   else if(x.k!=='text'){b.appendChild(el('div','lbl',KL[x.k]||('['+x.k+']')));}
   if(x.x)b.appendChild(el('div','',x.x));
   b.appendChild(el('span','tm',hhmm(x.ts)));
+  b.onclick=function(){msgMenu(x,b);};
   m.appendChild(b);
+}
+function msgMenu(x,node){
+  var b=sheet('פעולות על ההודעה');
+  function item(label,fn,cls){var r=el('div','it');r.appendChild(el('div','t',label));if(cls)r.firstChild.style.color=cls;r.onclick=fn;b.appendChild(r);return r;}
+  if(x.x)item('📋 העתק טקסט',function(){
+    try{navigator.clipboard.writeText(x.x);toast('הועתק ✅');}catch(e){toast('לא הצלחתי להעתיק');}closeSheet();});
+  function del(everyone,r){
+    var armed=r.getAttribute('data-a');
+    if(!armed){r.setAttribute('data-a','1');r.firstChild.textContent='⚠️ בטוח? לחץ שוב';setTimeout(function(){r.removeAttribute('data-a');},3000);return;}
+    api('/api/delete',{uid:cur,i:x.i,everyone:everyone}).then(function(){node.remove();toast('נמחק ✅');closeSheet();})
+      .catch(function(e){if(e.message!=='auth')toast(e.message||'המחיקה נכשלה');closeSheet();});
+  }
+  if(x.m){var r1=item('🗑️ מחק לכולם (גם אצל הלקוח)',function(){del(true,r1);},'#ff2e93');}
+  var r2=item('🧹 מחק רק מהאפליקציה',function(){del(false,r2);});
 }
 var AL={ok:'✅ אשר',way:'🚗 בדרך',done:'✔️ נמסרה',cancel:'❌ בטל'};
 function renderInfo(i){
