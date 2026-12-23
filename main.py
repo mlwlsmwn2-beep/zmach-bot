@@ -182,12 +182,15 @@ def default_data():
         "settings": {"open": True, "closed_msg": DEFAULT_CLOSED_MSG, "low_stock": 3, "eta_msg": DEFAULT_ETA_MSG,
                      "gift_rules": [{"who": "new", "min": 0, "gift": "צמח מיני במתנה 🌱"}], "referral_amount": 50, "panel_pw": None,
                      "quick": DEFAULT_QUICK,
-                     "welcome_promo": ""},
+                     "welcome_promo": "",
+                     "ad_title": "🌿 הבית של הדרדסים — מה יש היום", "ad_footer": "🚚 משלוחים עד הבית"},
         "chats": {},
         "reviews": [],
+        "targets": {},
+        "schedules": [],
         "chat_meta": {},
         "sessions": {},
-        "meta": {"saved_at": 0, "backup_msg_id": None, "last_backup": 0, "last_daily": "", "chat_seq": 0, "review_seq": 0},
+        "meta": {"saved_at": 0, "backup_msg_id": None, "last_backup": 0, "last_daily": "", "chat_seq": 0, "review_seq": 0, "sched_seq": 0},
     }
 
 
@@ -1637,28 +1640,215 @@ def dashboard_text(days=0):
     return text
 
 
+
+# =====================================================================
+#  קבוצות וערוצים: חיבור, שידור, פרסום אוטומטי ומודעת תפריט
+# =====================================================================
+DAYSETS = {"all": ([0, 1, 2, 3, 4, 5, 6], "כל יום"), "sun_thu": ([6, 0, 1, 2, 3], "א׳–ה׳"),
+           "fri": ([4], "שישי"), "sat": ([5], "שבת")}
+
+
+def target_ids():
+    return [int(k) for k, t in DATA["targets"].items() if t.get("active", True)]
+
+
+def target_label(t):
+    return ("📢 " if t.get("type") == "channel" else "👥 ") + str(t.get("title") or t.get("id"))
+
+
+def register_target(chat, status=None):
+    with LOCK:
+        DATA["targets"][str(chat.id)] = {"id": chat.id, "title": getattr(chat, "title", None) or str(chat.id),
+                                         "type": chat.type, "active": True, "added": time.time()}
+        save_data()
+    note = ""
+    if chat.type == "channel" and status not in (None, "administrator"):
+        note = "\n⚠️ בערוץ צריך להפוך את הבוט למנהל עם הרשאת פרסום הודעות."
+    safe_send(ADMIN_CHAT_ID, f"🔗 חובר בהצלחה: <b>{esc(target_label(DATA['targets'][str(chat.id)]))}</b>{note}",
+              parse_mode="HTML")
+
+
+def on_bot_membership(upd):
+    chat = upd.chat
+    if chat.type not in ("group", "supergroup", "channel"):
+        return
+    status = getattr(upd.new_chat_member, "status", "")
+    by_admin = str(getattr(upd.from_user, "id", "")) == ADMIN_KEY
+    if status in ("member", "administrator"):
+        if by_admin:
+            register_target(chat, status)
+        else:
+            safe_send(ADMIN_CHAT_ID, f"ℹ️ מישהו אחר הוסיף את הבוט ל-{esc(getattr(chat, 'title', ''))}. "
+                                     "לא חיברתי אותו. כדי לחבר: כתוב שם /connect.")
+    elif status in ("left", "kicked"):
+        with LOCK:
+            t = DATA["targets"].pop(str(chat.id), None)
+            save_data()
+        if t:
+            safe_send(ADMIN_CHAT_ID, f"🔌 הבוט הוסר מ-{esc(target_label(t))} והחיבור נותק.", parse_mode="HTML")
+
+
+def show_targets(chat_id):
+    m = types.InlineKeyboardMarkup()
+    ts = list(DATA["targets"].values())
+    if ts:
+        text = "📡 <b>קבוצות וערוצים מחוברים</b>\n\n" + "\n".join(f"• {esc(target_label(t))}" for t in ts)
+        m.row(btn("📣 שדר לכולם", "tg_bc_all"))
+        for t in ts:
+            m.row(btn(f"📣 שדר ל-{str(t['title'])[:18]}", f"tg_bc_{t['id']}"), btn("🗑️ הסר", f"tg_rm_{t['id']}"))
+    else:
+        text = ("📡 <b>קבוצות וערוצים</b>\n\nעוד לא חיברת אף אחד.\n\n"
+                f"<b>איך מחברים:</b>\n1. פתח את הקבוצה או הערוץ בטלגרם\n"
+                f"2. הוסף את @{bot_username()} (בערוץ: כמנהל עם הרשאת פרסום)\n"
+                "3. הוא מתחבר לבד ואתה מקבל הודעה. אם לא, כתוב בקבוצה /connect")
+    m.row(btn("⏰ פרסום אוטומטי", "sched"), btn("🖼️ מודעת תפריט", "adm"))
+    safe_send(chat_id, text, parse_mode="HTML", reply_markup=m)
+
+
+def menu_ad_text():
+    st = DATA["settings"]
+    lines = []
+    for p in DATA["products"].values():
+        if p.get("stock") is not None and p["stock"] <= 0:
+            continue
+        deal = " 🔥" if (p.get("on_deal") and p.get("deal_price") and not p.get("price_text")) else ""
+        lines.append(f"• {esc(p['name'])} — {esc(price_label(p))}{deal}")
+    text = f"<b>{esc(st.get('ad_title') or '')}</b>\n\n" + ("\n".join(lines) if lines else "בקרוב מוצרים חדשים 🌱")
+    if (st.get("ad_footer") or "").strip():
+        text += "\n\n" + esc(st["ad_footer"])
+    return text
+
+
+def order_kb():
+    m = types.InlineKeyboardMarkup()
+    m.add(types.InlineKeyboardButton("🛒 להזמנה בבוט", url=f"https://t.me/{bot_username()}"))
+    return m
+
+
+def send_post(chat, sch):
+    k = sch.get("kind")
+    if k == "menu":
+        bot.send_message(chat, menu_ad_text(), parse_mode="HTML", reply_markup=order_kb(), disable_web_page_preview=True)
+    elif k == "photo":
+        bot.send_photo(chat, sch["file"], caption=(sch.get("text") or None))
+    elif k == "video":
+        bot.send_video(chat, sch["file"], caption=(sch.get("text") or None))
+    else:
+        bot.send_message(chat, sch.get("text") or "", disable_web_page_preview=True)
+
+
+def post_to_targets(sch):
+    sent, failed = 0, []
+    for cid in target_ids():
+        try:
+            send_post(cid, sch)
+            sent += 1
+        except Exception as e:
+            print("פרסום נכשל ב", cid, e)
+            failed.append(str(DATA["targets"].get(str(cid), {}).get("title", cid)))
+        time.sleep(0.05)
+    return sent, failed
+
+
+def run_schedule(sch):
+    if not target_ids():
+        safe_send(ADMIN_CHAT_ID, f"⚠️ הפרסום האוטומטי #{sch['id']} לא נשלח: אין קבוצות או ערוצים מחוברים.")
+        return
+    sent, failed = post_to_targets(sch)
+    text = f"📣 פרסום אוטומטי #{sch['id']} נשלח ל-{sent} יעדים ✅"
+    if failed:
+        text += "\n⚠️ נכשל ב: " + ", ".join(failed) + "\n(בדוק שהבוט עדיין מנהל עם הרשאת פרסום)"
+    safe_send(ADMIN_CHAT_ID, text)
+
+
+def schedule_tick(lt):
+    """נקרא כל חצי דקה. שולח פרסומים שהגיע זמנם (עד 20 דקות איחור, אם הבוט ישן)."""
+    key = lt.strftime("%Y-%m-%d")
+    now_min = lt.hour * 60 + lt.minute
+    for sch in list(DATA["schedules"]):
+        if not sch.get("active", True) or lt.weekday() not in sch["days"] or sch.get("last") == key:
+            continue
+        try:
+            hh, mm = sch["time"].split(":")
+            late = now_min - (int(hh) * 60 + int(mm))
+        except ValueError:
+            continue
+        if 0 <= late <= 20:
+            sch["last"] = key
+            save_data()
+            run_schedule(sch)
+
+
+def schedule_worker():
+    while True:
+        time.sleep(30)
+        try:
+            schedule_tick(local_dt())
+        except Exception as e:
+            print("שגיאת פרסום אוטומטי:", repr(e))
+
+
+def show_schedules(chat_id):
+    m = types.InlineKeyboardMarkup()
+    text = "⏰ <b>פרסום אוטומטי</b>\n"
+    if DATA["schedules"]:
+        text += "\n"
+        for sc in DATA["schedules"]:
+            kind = {"menu": "מודעת תפריט (מתעדכנת)", "photo": "תמונה", "video": "סרטון"}.get(sc["kind"], "הודעה")
+            days = next((v[1] for v in DAYSETS.values() if v[0] == sc["days"]), "ימים נבחרים")
+            text += f"{'✅' if sc.get('active', True) else '⏸️'} #{sc['id']} • {sc['time']} • {days} • {kind}\n"
+            m.row(btn(("⏸️ השהה" if sc.get("active", True) else "▶️ הפעל") + f" #{sc['id']}", f"sc_tg_{sc['id']}"),
+                  btn(f"🗑️ מחק #{sc['id']}", f"sc_del_{sc['id']}"))
+    else:
+        text += "\nאין פרסומים מתוזמנים."
+    text += f"\n\nהפרסום יוצא ל-{len(target_ids())} קבוצות וערוצים מחוברים."
+    m.row(btn("➕ פרסום חדש", "sc_add"))
+    m.row(btn("🖼️ פרסום מודעת תפריט", "sc_menu"))
+    safe_send(chat_id, text, parse_mode="HTML", reply_markup=m)
+
+
+def show_ad_menu(chat_id):
+    safe_send(chat_id, "👇 <b>כך תיראה מודעת התפריט:</b>", parse_mode="HTML")
+    safe_send(chat_id, menu_ad_text(), parse_mode="HTML", reply_markup=order_kb(), disable_web_page_preview=True)
+    m = types.InlineKeyboardMarkup()
+    m.row(btn("📣 פרסם עכשיו בקבוצות", "adm_now"))
+    m.row(btn("⏰ קבע פרסום אוטומטי", "sc_menu"))
+    m.row(btn("✏️ כותרת", "ad_title"), btn("✏️ פרטים בתחתית", "ad_footer"))
+    safe_send(chat_id, "המודעה נבנית אוטומטית מהמוצרים שיש במלאי, והיא תמיד מעודכנת.", reply_markup=m)
+
+
 def bc_recipients():
     return [int(uid) for uid, u in DATA["users"].items()
             if u.get("status") == "active" and not u.get("blocked") and str(uid) != ADMIN_KEY]
 
 
+def bc_list(to):
+    if to == "customers":
+        return bc_recipients()
+    if to == "groups":
+        return target_ids()
+    return [int(to)] if str(to).lstrip("-").isdigit() and str(int(to)) in DATA["targets"] else []
+
+
 def bc_preview(chat_id, m):
-    admin_state["tmp"] = {"bc_mid": m.message_id}
+    to = (admin_state.get("tmp") or {}).get("bc_to", "customers")
+    admin_state["tmp"] = {"bc_mid": m.message_id, "bc_to": to}
     admin_state["state"] = None
-    n = len(bc_recipients())
+    n = len(bc_list(to))
+    who = "לקוחות" if to == "customers" else "קבוצות וערוצים"
     try:
         bot.copy_message(chat_id, chat_id, m.message_id)
     except Exception as e:
         print("תצוגה מקדימה נכשלה:", e)
     kb = types.InlineKeyboardMarkup()
-    kb.row(btn(f"✅ שלח ל-{n} לקוחות", "bc_go"))
+    kb.row(btn(f"✅ שלח ל-{n} {who}", "bc_go"))
     kb.row(btn("❌ ביטול", "bc_cancel"))
     safe_send(chat_id, "👆 כך ההודעה תיראה ללקוחות. לשלוח?", reply_markup=kb)
 
 
-def bc_run(admin_chat, mid):
+def bc_run(admin_chat, mid, to="customers"):
     sent = failed = 0
-    for uid in bc_recipients():
+    for uid in bc_list(to):
         try:
             bot.copy_message(uid, admin_chat, mid)
             sent += 1
@@ -1666,8 +1856,9 @@ def bc_run(admin_chat, mid):
             failed += 1
             print("שידור נכשל ללקוח", uid, e)
         time.sleep(0.06)
-    safe_send(admin_chat, f"📣 השידור הסתיים: נשלח ל-{sent} לקוחות"
-              + (f", נכשל ל-{failed} (כנראה חסמו את הבוט)" if failed else "") + " ✅")
+    what = "לקוחות" if to == "customers" else "קבוצות וערוצים"
+    safe_send(admin_chat, f"📣 השידור הסתיים: נשלח ל-{sent} {what}"
+              + (f", נכשל ל-{failed}" + (" (כנראה חסמו את הבוט)" if to == "customers" else " (בדוק שהבוט מנהל עם הרשאת פרסום)") if failed else "") + " ✅")
 
 
 def show_gift_rules(chat_id):
@@ -1693,6 +1884,7 @@ def dashboard_markup():
     m.row(btn("🎁 מתנות וחוקים", "gifts"), btn("🤝 סכום הפניה", "refamount"))
     m.row(btn("🎉 הודעה ללקוחות חדשים", "welcomepromo"))
     m.row(btn("📣 שידור ללקוחות", "bc_start"), btn("⭐ ביקורות", "reviews"))
+    m.row(btn("📡 קבוצות וערוצים", "targets"), btn("🖼️ מודעת תפריט", "adm"))
     m.row(btn("💾 גיבוי עכשיו", "backup_now"))
     return m
 
@@ -1938,6 +2130,23 @@ def handle_admin_state(m):
         save_data()
         admin_state["state"] = None
         safe_send(cid, "✅ בוטל" if text == "-" else "✅ נשמר. כך זה יופיע ללקוחות:\n\n" + text[:600])
+    elif st in ("ad_title", "ad_footer"):
+        DATA["settings"][st] = "" if text == "-" else text[:400]
+        save_data()
+        admin_state["state"] = None
+        safe_send(cid, "✅ נשמר")
+        show_ad_menu(cid)
+    elif st == "sc_time":
+        mt = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text)
+        if not mt:
+            safe_send(cid, "שלח שעה בפורמט כמו 09:30 (או /cancel)")
+            return
+        tmp["sc_time"] = f"{int(mt.group(1)):02d}:{mt.group(2)}"
+        admin_state["state"] = None
+        kb = types.InlineKeyboardMarkup()
+        kb.row(btn("כל יום", "sc_day_all"), btn("א׳–ה׳", "sc_day_sun_thu"))
+        kb.row(btn("שישי", "sc_day_fri"), btn("שבת", "sc_day_sat"))
+        safe_send(cid, "באילו ימים?", reply_markup=kb)
     elif st == "gr_min":
         mode, val = parse_price(text)
         if mode != "num":
@@ -2077,6 +2286,23 @@ def route_admin(m):
         bc_preview(chat_id, m)
         return
 
+    if st == "sc_content" and not text.startswith("/") and text not in ADMIN_BUTTONS:
+        ct = m.content_type
+        cap = (getattr(m, "caption", None) or "")[:1000]
+        if ct == "text":
+            sc_ = {"kind": "text", "text": text[:3500]}
+        elif ct == "photo":
+            sc_ = {"kind": "photo", "text": cap, "file": m.photo[-1].file_id}
+        elif ct == "video":
+            sc_ = {"kind": "video", "text": cap, "file": m.video.file_id}
+        else:
+            safe_send(chat_id, "אפשר לשלוח טקסט, תמונה או סרטון. נסה שוב או /cancel")
+            return
+        admin_state["tmp"] = {"sc": sc_}
+        admin_state["state"] = "sc_time"
+        safe_send(chat_id, "באיזו שעה לפרסם? (למשל 09:30)")
+        return
+
     if st.startswith("pvideo:") and not text.startswith("/") and text not in ADMIN_BUTTONS:
         if m.content_type == "video":
             pid = st.split(":", 1)[1]
@@ -2136,6 +2362,10 @@ def on_message(m):
         if is_admin(m.chat.id):
             route_admin(m)
             return
+        if m.chat.type in ("group", "supergroup") and (m.text or "").startswith("/connect") \
+                and str(getattr(m.from_user, "id", "")) == ADMIN_KEY:
+            register_target(m.chat)
+            return
         if m.chat.type != "private":
             return
         if any(c.get("chat_id") == m.chat.id for c in DATA["couriers"].values()):
@@ -2149,6 +2379,14 @@ def on_message(m):
         route_customer(m, u)
     except Exception as e:
         print("שגיאה בטיפול בהודעה:", repr(e))
+
+
+@bot.my_chat_member_handler()
+def on_my_chat_member(upd):
+    try:
+        on_bot_membership(upd)
+    except Exception as e:
+        print("שגיאת חיבור קבוצה:", repr(e))
 
 
 CUSTOMER_EXACT = {"rv_skip", "cart", "clearcart", "checkout", "confirm_order", "browse", "ck_note", "ck_addr", "ck_phone", "backcart"}
@@ -2423,6 +2661,94 @@ def on_callback(call):
             answer(call)
             show_reviews_admin(chat_id)
             return
+        if data == "targets":
+            answer(call)
+            show_targets(chat_id)
+            return
+        if data.startswith("tg_bc_"):
+            to = "groups" if data == "tg_bc_all" else data[6:]
+            if not bc_list(to):
+                answer(call, "אין יעד מחובר", True)
+                return
+            answer(call)
+            admin_state["state"] = "bc_msg"
+            admin_state["tmp"] = {"bc_to": to}
+            safe_send(chat_id, "📣 שלח עכשיו את ההודעה לפרסום (טקסט, תמונה או סרטון עם כיתוב). לפני השליחה תראה תצוגה ותאשר. /cancel לביטול.")
+            return
+        if data.startswith("tg_rm_"):
+            with LOCK:
+                DATA["targets"].pop(data[6:], None)
+                save_data()
+            answer(call, "הוסר מהרשימה")
+            show_targets(chat_id)
+            return
+        if data == "adm":
+            answer(call)
+            show_ad_menu(chat_id)
+            return
+        if data == "adm_now":
+            if not target_ids():
+                answer(call, "אין קבוצות או ערוצים מחוברים", True)
+                return
+            answer(call, "מפרסם…")
+            sent, failed = post_to_targets({"kind": "menu"})
+            safe_send(chat_id, f"📣 המודעה נשלחה ל-{sent} יעדים ✅" + (f"\n⚠️ נכשל ב: {', '.join(failed)}" if failed else ""))
+            return
+        if data in ("ad_title", "ad_footer"):
+            answer(call)
+            admin_state["state"] = data
+            safe_send(chat_id, ("שלח כותרת חדשה למודעה:" if data == "ad_title" else "שלח את הפרטים שיופיעו בתחתית (משלוחים, מינימום הזמנה וכו'). '-' למחיקה:")
+                      + "\nכרגע: " + (DATA["settings"].get(data) or "אין"))
+            return
+        if data == "sched":
+            answer(call)
+            show_schedules(chat_id)
+            return
+        if data in ("sc_add", "sc_menu"):
+            answer(call)
+            if data == "sc_menu":
+                admin_state["tmp"] = {"sc": {"kind": "menu"}}
+                admin_state["state"] = "sc_time"
+                safe_send(chat_id, "באיזו שעה לפרסם את מודעת התפריט? (למשל 09:30)")
+            else:
+                admin_state["tmp"] = {}
+                admin_state["state"] = "sc_content"
+                safe_send(chat_id, "שלח עכשיו את התוכן לפרסום: טקסט, או תמונה/סרטון עם כיתוב. /cancel לביטול.")
+            return
+        if data.startswith("sc_day_"):
+            key = data[7:]
+            tmp_ = admin_state.get("tmp") or {}
+            if key not in DAYSETS or not tmp_.get("sc") or not tmp_.get("sc_time"):
+                answer(call, "התהליך פג, התחל מחדש", True)
+                return
+            with LOCK:
+                DATA["meta"]["sched_seq"] = DATA["meta"].get("sched_seq", 0) + 1
+                sch = dict(tmp_["sc"], id=DATA["meta"]["sched_seq"], time=tmp_["sc_time"],
+                           days=list(DAYSETS[key][0]), active=True, last="")
+                DATA["schedules"].append(sch)
+                save_data()
+            admin_state["tmp"] = {}
+            answer(call, "נשמר ✅")
+            safe_send(chat_id, f"✅ נקבע פרסום #{sch['id']}: {sch['time']}, {DAYSETS[key][1]}")
+            show_schedules(chat_id)
+            return
+        if data.startswith(("sc_tg_", "sc_del_")):
+            try:
+                sid = int(data.split("_")[2])
+            except (IndexError, ValueError):
+                answer(call)
+                return
+            with LOCK:
+                if data.startswith("sc_del_"):
+                    DATA["schedules"] = [x for x in DATA["schedules"] if x["id"] != sid]
+                else:
+                    for x in DATA["schedules"]:
+                        if x["id"] == sid:
+                            x["active"] = not x.get("active", True)
+                save_data()
+            answer(call, "עודכן ✅")
+            show_schedules(chat_id)
+            return
         if data.startswith(("rv_ok_", "rv_del_")):
             try:
                 rid = int(data.split("_")[2])
@@ -2448,7 +2774,7 @@ def on_callback(call):
         if data == "bc_start":
             answer(call)
             admin_state["state"] = "bc_msg"
-            admin_state["tmp"] = {}
+            admin_state["tmp"] = {"bc_to": "customers"}
             safe_send(chat_id, f"📣 <b>שידור לכל הלקוחות</b> ({len(bc_recipients())} לקוחות פעילים)\n\n"
                                "שלח עכשיו את ההודעה: טקסט, או תמונה/סרטון עם כיתוב.\n"
                                "לפני השליחה תראה איך זה ייראה ותאשר. /cancel לביטול.", parse_mode="HTML")
@@ -2463,6 +2789,7 @@ def on_callback(call):
             return
         if data == "bc_go":
             bmid = (admin_state.get("tmp") or {}).get("bc_mid")
+            bto = (admin_state.get("tmp") or {}).get("bc_to", "customers")
             if not bmid:
                 answer(call, "אין הודעה לשידור", True)
                 return
@@ -2472,7 +2799,7 @@ def on_callback(call):
                 bot.edit_message_reply_markup(chat_id, mid, reply_markup=None)
             except Exception:
                 pass
-            threading.Thread(target=bc_run, args=(chat_id, bmid), daemon=True).start()
+            threading.Thread(target=bc_run, args=(chat_id, bmid, bto), daemon=True).start()
             return
         if data.startswith("pvdel_"):
             p = DATA["products"].get(data[6:])
@@ -3644,6 +3971,7 @@ if __name__ == "__main__":
         _backup_state["dirty"] = True
     threading.Thread(target=backup_worker, daemon=True).start()
     threading.Thread(target=daily_worker, daemon=True).start()
+    threading.Thread(target=schedule_worker, daemon=True).start()
     try:
         bot.send_message(
             ADMIN_CHAT_ID,
