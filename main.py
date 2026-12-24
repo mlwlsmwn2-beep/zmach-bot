@@ -1675,7 +1675,9 @@ def on_bot_membership(upd):
     status = getattr(upd.new_chat_member, "status", "")
     by_admin = str(getattr(upd.from_user, "id", "")) == ADMIN_KEY
     if status in ("member", "administrator"):
-        if by_admin:
+        print("חיבור קבוצה/ערוץ:", chat.type, status, "מוסיף:", getattr(upd.from_user, "id", None))
+        # ערוץ: רק מי שמנהל את הערוץ יכול להפוך בוט למנהל, לכן מחברים אוטומטית
+        if by_admin or (chat.type == "channel" and status == "administrator"):
             register_target(chat, status)
         else:
             safe_send(ADMIN_CHAT_ID, f"ℹ️ מישהו אחר הוסיף את הבוט ל-{esc(getattr(chat, 'title', ''))}. "
@@ -1722,6 +1724,9 @@ def menu_ad_text():
 def order_kb():
     m = types.InlineKeyboardMarkup()
     m.add(types.InlineKeyboardButton("🛒 להזמנה בבוט", url=f"https://t.me/{bot_username()}"))
+    contact = (DATA["settings"].get("contact_user") or "BossOfOrders").lstrip("@").strip()
+    if contact:
+        m.add(types.InlineKeyboardButton("📩 לפנייה", url=f"https://t.me/{contact}"))
     return m
 
 
@@ -2387,6 +2392,19 @@ def on_my_chat_member(upd):
         on_bot_membership(upd)
     except Exception as e:
         print("שגיאת חיבור קבוצה:", repr(e))
+
+
+@bot.channel_post_handler(content_types=["text"])
+def on_channel_post(m):
+    try:
+        if (m.text or "").strip().startswith("/connect"):
+            register_target(m.chat)
+            try:
+                bot.delete_message(m.chat.id, m.message_id)
+            except Exception:
+                pass
+    except Exception as e:
+        print("שגיאת חיבור ערוץ:", repr(e))
 
 
 CUSTOMER_EXACT = {"rv_skip", "cart", "clearcart", "checkout", "confirm_order", "browse", "ck_note", "ck_addr", "ck_phone", "backcart"}
