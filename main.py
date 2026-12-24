@@ -455,16 +455,44 @@ def do_backup(force=False):
         _backup_lock.release()
 
 
+def _startup_retry(fn, what):
+    """תקלת רשת בעלייה: מנסים שוב במקום לעלות ריקים. תשובת שגיאה מטלגרם (4xx) לא תשתנה, לכן נזרקת מיד."""
+    delay, tries = 2, 0
+    while True:
+        try:
+            return fn()
+        except Exception as e:
+            code = getattr(e, "error_code", None)
+            if code is not None and code < 500 and code != 429:
+                raise
+            tries += 1
+            print(f"{what} נכשלה (ניסיון {tries}):", repr(e))
+            if tries >= 5 and DATA["meta"].get("saved_at"):
+                raise                    # יש נתונים מקומיים, אפשר לעלות איתם
+            time.sleep(delay)
+            delay = min(delay * 2, 30)
+
+
+def _get_admin_chat():
+    try:
+        return _startup_retry(lambda: bot.get_chat(ADMIN_CHAT_ID), "קריאת צ'אט המנהל")
+    except Exception as e:
+        if getattr(e, "error_code", None) in (400, 403):
+            return None
+        raise
+
+
 def restore_from_telegram():
     """בעליה: מחפש גיבוי מוצמד בצ'אט המנהל ומשחזר אותו אם הוא חדש מהמקומי."""
     try:
-        chat = bot.get_chat(ADMIN_CHAT_ID)
+        chat = _get_admin_chat()
+        if chat is None:
+            return "אין גיבוי: המנהל עוד לא פתח צ'אט עם הבוט הזה (שלח לו /start)"
         pm = getattr(chat, "pinned_message", None)
         doc = getattr(pm, "document", None) if pm else None
         if not doc or (doc.file_name or "") != BACKUP_FILENAME:
             return "לא נמצא גיבוי קודם"
-        info = bot.get_file(doc.file_id)
-        raw = bot.download_file(info.file_path)
+        raw = _startup_retry(lambda: bot.download_file(bot.get_file(doc.file_id).file_path), "הורדת הגיבוי")
         remote = json.loads(raw.decode("utf-8"))
         if not isinstance(remote, dict) or "users" not in remote:
             return "קובץ הגיבוי לא תקין"
@@ -801,11 +829,20 @@ def join_courier(m, code):
         if not cour:
             safe_send(m.chat.id, "הקישור לא תקין או שפג תוקפו.")
             return
+        if cour.get("chat_id"):          # הקישור חד-פעמי: מי שכבר מחובר לא מוחלף
+            if cour["chat_id"] == m.chat.id:
+                safe_send(m.chat.id, "אתה כבר מחובר כשליח 🚚")
+            else:
+                safe_send(m.chat.id, "הקישור כבר נוצל. בקשו מהמנהל קישור חדש.")
+            return
         cour["chat_id"] = m.chat.id
         save_data()
     safe_send(m.chat.id, f"🚚 שלום {esc(cour['name'])}! הוגדרת כשליח. הזמנות למשלוח יגיעו אליך כאן.",
               parse_mode="HTML")
-    safe_send(ADMIN_CHAT_ID, f"✅ השליח {esc(cour['name'])} התחבר בהצלחה.", parse_mode="HTML")
+    fu = m.from_user
+    who = " ".join(x for x in [fu.first_name, fu.last_name] if x) + (f" (@{fu.username})" if fu.username else "")
+    safe_send(ADMIN_CHAT_ID, f"✅ השליח {esc(cour['name'])} התחבר מהחשבון: {esc(who)}\n"
+                             "לא הוא? לחץ על שמו ב'🚚 שליחים' ונתק אותו.", parse_mode="HTML")
 
 
 def customer_registration(m, u):
@@ -865,10 +902,43 @@ def customer_registration(m, u):
     return False
 
 
+def clear_verification_photos(u, extra_mid=None):
+    """מוחק את תמונות האימות מהנתונים ומצ'אט המנהל. מחזיר כמה הודעות טלגרם לא הרשה למחוק."""
+    with LOCK:
+        mids = set(u.pop("ver_msgs", None) or [])
+        u["id_photo"] = None
+        u["selfie"] = None
+        save_data()
+    if extra_mid:
+        mids.add(extra_mid)
+    failed = 0
+    for x in mids:
+        try:
+            bot.delete_message(ADMIN_CHAT_ID, x)
+        except Exception as e:
+            if "not found" not in str(e).lower():
+                failed += 1
+                print("מחיקת תמונת אימות נכשלה:", e)
+    return failed
+
+
+def old_photo_users():
+    """לקוחות שכבר טופלו ועדיין שמורות להם תמונות אימות."""
+    return [u for u in list(DATA["users"].values())
+            if (u.get("id_photo") or u.get("selfie")) and u["status"] not in ("selfie", "pending")]
+
+
+def remember_ver_msg(u, sent):
+    if sent:
+        with LOCK:
+            u.setdefault("ver_msgs", []).append(sent.message_id)
+            save_data()
+
+
 def notify_admin_verification(u):
     uname = f"\n@{u['username']}" if u.get("username") else ""
     try:
-        bot.send_photo(ADMIN_CHAT_ID, u["id_photo"], caption=f"🪪 תעודת זהות — {user_name(u)}\n🆔 {u['id']}")
+        remember_ver_msg(u, bot.send_photo(ADMIN_CHAT_ID, u["id_photo"], caption=f"🪪 תעודת זהות — {user_name(u)}\n🆔 {u['id']}"))
     except Exception as e:
         print("שליחת תעודה למנהל נכשלה:", e)
     cap = f"🤳 סלפי — {user_name(u)}{uname}\n🆔 {u['id']}"
@@ -887,6 +957,7 @@ def notify_admin_verification(u):
         except Exception as e:
             print("שליחת סלפי נכשלה:", e)
     if sent:
+        remember_ver_msg(u, sent)
         admin_reply_map[sent.message_id] = u["id"]
 
 
@@ -1103,13 +1174,14 @@ def show_checkout(uid, edit=None):
     lines = [cart_line(p, q, uid) for _, p, q in items]
     note = drafts.setdefault(uid, {"note": ""}).get("note", "")
     pr = pricing(u, total)
+    no_phone = L(uid, "נדבר איתכם בטלגרם", "We'll contact you on Telegram")
     text = (
         L(uid, "📋 <b>סיכום ההזמנה</b>", "📋 <b>Order summary</b>") + "\n\n" + "\n".join(lines) +
         pricing_lines(pr, uid) + L(uid, f"\n\n💰 <b>סה״כ לתשלום: {pr['final']}₪</b> (מזומן לשליח)",
                                    f"\n\n💰 <b>Total to pay: {pr['final']}₪</b> (cash to the courier)")
         + (L(uid, TEXT_PRICE_NOTE, TEXT_PRICE_NOTE_EN) if any(p.get("price_text") for _, p, _q in items) else "") + "\n"
         f"📍 {esc(u.get('address'))}\n"
-        f"📞 {esc(u.get('phone')) or L(uid, 'נדבר איתכם בטלגרם', "We'll contact you on Telegram")}"
+        f"📞 {esc(u.get('phone')) or no_phone}"
     )
     if note:
         text += f"\n📝 {esc(note)}"
@@ -2081,6 +2153,9 @@ def dashboard_markup():
     m.row(btn("📡 קבוצות וערוצים", "targets"), btn("🖼️ מודעת תפריט", "adm"))
     m.row(btn("🇬🇧 מוצרים באנגלית", "english"))
     m.row(btn("💾 גיבוי עכשיו", "backup_now"))
+    old = len(old_photo_users())
+    if old:
+        m.row(btn(f"🧹 מחק תמונות אימות ישנות ({old})", "verpurge"))
     return m
 
 
@@ -2207,14 +2282,40 @@ def show_couriers(chat_id):
     safe_send(chat_id, "🚚 מאגר השליחים שלך:", reply_markup=couriers_markup())
 
 
+_BOT_USERNAME_VERIFIED = False
+
+
 def bot_username():
-    global BOT_USERNAME
-    if not BOT_USERNAME:
+    """
+    מחזיר את שם המשתמש האמיתי של הבוט מטלגרם.
+    משתנה הסביבה BOT_USERNAME משמש רק כגיבוי אם Telegram לא זמין.
+    """
+    global BOT_USERNAME, _BOT_USERNAME_VERIFIED
+
+    if not _BOT_USERNAME_VERIFIED:
+        configured_username = (BOT_USERNAME or "").strip().lstrip("@")
         try:
-            BOT_USERNAME = bot.get_me().username
-        except Exception:
-            BOT_USERNAME = "BossControlILBot"
-    return BOT_USERNAME
+            me = bot.get_me()
+            actual_username = (getattr(me, "username", None) or "").strip().lstrip("@")
+            if not actual_username:
+                raise RuntimeError("Telegram לא החזיר username לבוט")
+            BOT_USERNAME = actual_username
+        except Exception as e:
+            if configured_username:
+                BOT_USERNAME = configured_username
+                print(
+                    "אזהרה: לא ניתן לאמת את שם המשתמש מול Telegram; "
+                    f"משתמשים בערך BOT_USERNAME מהסביבה. סיבה: {e!r}"
+                )
+                return configured_username      # גיבוי זמני: בפעם הבאה בודקים שוב מול טלגרם
+            else:
+                raise RuntimeError(
+                    "לא ניתן לקבל את שם המשתמש של הבוט מ-Telegram. "
+                    "בדוק BOT_TOKEN ואת החיבור לאינטרנט."
+                ) from e
+        _BOT_USERNAME_VERIFIED = True
+
+    return (BOT_USERNAME or "").strip().lstrip("@")
 
 
 def menu_admin_markup():
@@ -2433,7 +2534,7 @@ def handle_admin_state(m):
         with LOCK:
             cid_ = f"c{DATA['next_courier_num']}"
             DATA["next_courier_num"] += 1
-            code = os.urandom(4).hex()
+            code = secrets.token_hex(8)
             DATA["couriers"][cid_] = {"name": text, "chat_id": None, "code": code}
             save_data()
         admin_state["state"] = None
@@ -2847,6 +2948,14 @@ def on_callback(call):
             if not o or not cour:
                 answer(call, "לא נמצא")
                 return
+            mine = [(k, c) for k, c in DATA["couriers"].items() if c.get("chat_id") == chat_id]
+            if o.get("courier_id"):
+                cour = next((c for k, c in mine if k == o["courier_id"]), None)
+            else:                        # הזמנות ישנות: נשמר בהן רק שם השליח
+                cour = next((c for k, c in mine if c["name"] == o.get("courier")), None)
+            if not cour:
+                answer(call, "ההזמנה הזו לא משויכת אליך", True)
+                return
             if o["status"] == STATUS_CANCEL:
                 answer(call, "ההזמנה בוטלה", True)
                 return
@@ -3147,6 +3256,13 @@ def on_callback(call):
             if not u:
                 answer(call, "לא נמצא")
                 return
+            if u["status"] != "pending":     # הודעה ישנה: לא משנים לקוח שכבר טופל
+                answer(call, "הבקשה הזו כבר טופלה", True)
+                try:
+                    bot.edit_message_reply_markup(chat_id, mid, reply_markup=None)
+                except Exception:
+                    pass
+                return
             if data.startswith("ver_ok_"):
                 u["status"] = "name"
                 save_data()
@@ -3165,15 +3281,36 @@ def on_callback(call):
                 bot.edit_message_caption(f"{call.message.caption or ''}\n\n{label}", chat_id, mid, reply_markup=None)
             except Exception:
                 pass
+            failed = clear_verification_photos(u, mid)
+            done = safe_send(chat_id, f"{label}: {user_name(u)}\n🆔 {u['id']}\n" + (
+                "🧹 תמונות האימות נמחקו." if not failed else
+                "⚠️ התמונות נמחקו מהבוט, אבל טלגרם לא הרשה למחוק חלק מההודעות כאן (כנראה עברו 48 שעות). מחק אותן ידנית."))
+            if done:
+                admin_reply_map[done.message_id] = u["id"]
+            return
+        if data == "verpurge":
+            answer(call)
+            m = types.InlineKeyboardMarkup()
+            m.row(btn("🗑️ כן, מחק", "verpurge_yes"), btn("ביטול", "noop"))
+            safe_send(chat_id, f"למחוק מהבוט את תמונות האימות של {len(old_photo_users())} לקוחות שכבר טופלו?\n"
+                               "אי אפשר לשחזר. לקוחות שמחכים לאישור לא נכללים.", reply_markup=m)
+            return
+        if data == "verpurge_yes":
+            olds = old_photo_users()
+            for u in olds:
+                clear_verification_photos(u)
+            answer(call, "נמחק ✅")
+            safe_send(chat_id, f"🧹 נמחקו תמונות האימות של {len(olds)} לקוחות מהבוט.\n"
+                               "תמונות ישנות שנשלחו לצ'אט הזה צריך למחוק מכאן ידנית.")
             return
         if data.startswith("ver_view_"):
             u = get_user(data[9:])
             answer(call)
             if u and u.get("id_photo"):
                 try:
-                    bot.send_photo(chat_id, u["id_photo"], caption=f"🪪 {user_name(u)}\n🆔 {u['id']}")
+                    remember_ver_msg(u, bot.send_photo(chat_id, u["id_photo"], caption=f"🪪 {user_name(u)}\n🆔 {u['id']}"))
                     if u.get("selfie"):
-                        bot.send_photo(chat_id, u["selfie"], caption=f"🤳 {user_name(u)}\n🆔 {u['id']}")
+                        remember_ver_msg(u, bot.send_photo(chat_id, u["selfie"], caption=f"🤳 {user_name(u)}\n🆔 {u['id']}"))
                 except Exception as e:
                     print("שליחת תמונות אימות נכשלה:", e)
             return
@@ -3279,6 +3416,8 @@ def on_callback(call):
                 answer(call, "השליחה לשליח נכשלה", True)
                 return
             o["courier"] = c["name"]
+            o["courier_id"] = cid
+            save_data()
             set_status(o, STATUS_COURIER)
             answer(call, "נשלח לשליח ✅")
             safe_send(chat_id, f"🚚 הזמנה #{o['id']} נשלחה ל{esc(c['name'])}.", parse_mode="HTML")
@@ -3385,6 +3524,24 @@ def on_callback(call):
             if c and not c.get("chat_id"):
                 link = f"https://t.me/{bot_username()}?start=courier_{c['code']}"
                 safe_send(chat_id, f"הקישור להתחברות של {c['name']}:\n{link}", disable_web_page_preview=True)
+            elif c:
+                m = types.InlineKeyboardMarkup()
+                m.row(btn("🔄 נתק והפק קישור חדש", f"crnew_{data[7:]}"), btn("ביטול", "noop"))
+                safe_send(chat_id, f"🚚 {c['name']} מחובר.\nאם החליף טלפון או שמישהו אחר התחבר במקומו, אפשר לנתק ולהפיק קישור חדש:",
+                          reply_markup=m)
+            return
+        if data.startswith("crnew_"):
+            c = DATA["couriers"].get(data[6:])
+            if not c:
+                answer(call, "לא נמצא")
+                return
+            with LOCK:
+                c["chat_id"] = None
+                c["code"] = secrets.token_hex(8)
+                save_data()
+            answer(call, "נותק ✅")
+            link = f"https://t.me/{bot_username()}?start=courier_{c['code']}"
+            safe_send(chat_id, f"הקישור החדש של {c['name']}:\n{link}", disable_web_page_preview=True)
             return
 
         # תפריט לקוחות
@@ -3406,9 +3563,40 @@ def on_callback(call):
 # =====================================================================
 #  אפליקציית צ'אטים (Mini App בתוך טלגרם) + שרת בריאות
 # =====================================================================
-APP_URL = (os.environ.get("APP_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "https://zmach-bot-1.onrender.com").rstrip("/")
+APP_URL = (os.environ.get("APP_URL") or os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("RAILWAY_PUBLIC_DOMAIN")
+           or "https://zmach-bot-1.onrender.com").strip().rstrip("/")
+if not APP_URL.startswith(("http://", "https://")):
+    APP_URL = "https://" + APP_URL
 SESSION_SECONDS = 30 * 86400
 _login_fails = {}   # ip -> [מספר כישלונות, חסום עד]
+_login_lock = threading.Lock()
+_login_recent = []  # זמני ניסיונות הסיסמה האחרונים, מכל הכתובות יחד
+LOGIN_WINDOW = 600
+LOGIN_MAX_TOTAL = 20
+
+
+def login_attempt_allowed(ip):
+    """סופר ניסיון סיסמה לפני הבדיקה. המגבלה הכללית עובדת גם אם מזייפים כתובת IP."""
+    now = time.time()
+    with _login_lock:
+        _login_recent[:] = [t for t in _login_recent if now - t < LOGIN_WINDOW]
+        for k in [k for k, v in _login_fails.items() if now - v[2] > LOGIN_WINDOW]:
+            del _login_fails[k]
+        rec = _login_fails.get(ip, [0, 0, now])
+        if rec[1] > now or len(_login_recent) >= LOGIN_MAX_TOTAL:
+            return False
+        _login_recent.append(now)
+        rec = [rec[0] + 1, 0, now]
+        if rec[0] >= 5:
+            rec = [0, now + 300, now]
+        _login_fails[ip] = rec
+        return True
+
+
+def login_succeeded(ip):
+    with _login_lock:
+        _login_fails.pop(ip, None)
+        _login_recent.clear()
 
 
 def _hash_pw(pw, salt_hex):
@@ -3655,6 +3843,9 @@ def api_file(fid):
     return data, ctype
 
 
+APP_READY = threading.Event()   # האפליקציה נפתחת רק אחרי שהשחזור הסתיים, כדי שלא תדרוס את הגיבוי
+
+
 class AppHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3713,6 +3904,9 @@ class AppHandler(BaseHTTPRequestHandler):
             if not p.startswith("/api/"):
                 self._reply(200, b"OK", "text/plain; charset=utf-8")
                 return
+            if not APP_READY.is_set():
+                self._json(503, {"error": "הבוט עולה, נסה שוב בעוד רגע"})
+                return
             if not valid_session(self._token(q)):
                 self._json(401, {"error": "נדרשת כניסה"})
                 return
@@ -3751,6 +3945,10 @@ class AppHandler(BaseHTTPRequestHandler):
             url = urllib.parse.urlparse(self.path)
             q = urllib.parse.parse_qs(url.query)
             p = url.path
+            if not APP_READY.is_set():
+                self.close_connection = True
+                self._json(503, {"error": "הבוט עולה, נסה שוב בעוד רגע"})
+                return
             if p == "/api/sendphoto":
                 if not valid_session(self._token(q)):
                     self.close_connection = True
@@ -3770,11 +3968,6 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             body = self._body()
             if p == "/api/login":
-                ip = self._ip()
-                rec = _login_fails.get(ip, [0, 0])
-                if rec[1] > time.time():
-                    self._json(429, {"error": "יותר מדי ניסיונות. נסה שוב בעוד כמה דקות."})
-                    return
                 if body.get("initData"):
                     if verify_init_data(str(body["initData"])):
                         self._json(200, {"token": new_session("tg")})
@@ -3784,14 +3977,14 @@ class AppHandler(BaseHTTPRequestHandler):
                 if not DATA["settings"].get("panel_pw"):
                     self._json(401, {"error": "עוד לא נקבעה סיסמה. בבוט: צ'אטים ← הגדר סיסמה."})
                     return
+                ip = self._ip()
+                if not login_attempt_allowed(ip):
+                    self._json(429, {"error": "יותר מדי ניסיונות. נסה שוב בעוד כמה דקות, או היכנס דרך טלגרם."})
+                    return
                 if check_panel_password(str(body.get("password", ""))):
-                    _login_fails.pop(ip, None)
+                    login_succeeded(ip)
                     self._json(200, {"token": new_session("pw")})
                 else:
-                    rec[0] += 1
-                    if rec[0] >= 5:
-                        rec = [0, time.time() + 300]
-                    _login_fails[ip] = rec
                     self._json(401, {"error": "סיסמה שגויה"})
                 return
             if not valid_session(self._token(q)):
@@ -4218,7 +4411,8 @@ if(tg&&tg.initData){
 def _on_term(signum, frame):
     print("התקבל SIGTERM - מבצע גיבוי אחרון")
     try:
-        do_backup(force=True)
+        if APP_READY.is_set():           # באמצע שחזור אסור לדרוס את הגיבוי
+            do_backup(force=True)
     except Exception:
         pass
     os._exit(0)
@@ -4251,7 +4445,18 @@ if __name__ == "__main__":
     except Exception as e:
         print("לא ניתן לרשום SIGTERM:", e)
     status = restore_from_telegram()
+    APP_READY.set()
     print("מצב נתונים:", status)
+    try:
+        bot_name = "@" + bot_username()
+    except Exception as e:
+        bot_name = "שם הבוט לא זוהה"
+        print("זיהוי שם הבוט נכשל:", repr(e))
+    print("מחובר כ:", bot_name, "| אפליקציה:", APP_URL + "/app")
+    try:
+        bot.remove_webhook()             # webhook פעיל חוסם קבלת הודעות ב-polling
+    except Exception as e:
+        print("ניקוי webhook נכשל:", repr(e))
     if not DATA["meta"].get("backup_msg_id"):
         _backup_state["dirty"] = True
     threading.Thread(target=backup_worker, daemon=True).start()
@@ -4260,7 +4465,7 @@ if __name__ == "__main__":
     try:
         bot.send_message(
             ADMIN_CHAT_ID,
-            f"✅ הבוט פעיל\n💾 {status}\n👥 {len(DATA['users'])} לקוחות • 🧾 {len(DATA['orders'])} הזמנות",
+            f"✅ הבוט פעיל: {bot_name}\n🔗 {APP_URL}/app\n💾 {status}\n👥 {len(DATA['users'])} לקוחות • 🧾 {len(DATA['orders'])} הזמנות",
             disable_notification=True,
         )
     except Exception as e:
