@@ -87,7 +87,7 @@ def day_start(days_back=0):
 #  טקסטים
 # =====================================================================
 WELCOME = (
-    "🍄💙 ברוכים הבאים לבית של הדרדסים! 💙🍄\n\n"
+    "🍄💙 ברוכים הבאים לבוס הגדול! 💙🍄\n\n"
     "שמחים שהגעתם אלינו 🌿\n"
     "כאן מזמינים בקלות, בנעימות ובלי כאב ראש — הכול דרך הצ'אט הזה."
 )
@@ -128,7 +128,7 @@ DEFAULT_CLOSED_MSG = "🔒 העסק סגור כרגע ולא מקבל הזמנו
 
 # ---------- אנגלית (לקוח שבחר English) ----------
 WELCOME_EN = (
-    "🍄💙 Welcome to the Smurfs' House! 💙🍄\n\n"
+    "🍄💙 Welcome to The Big Boss! 💙🍄\n\n"
     "We're glad you're here 🌿\n"
     "Ordering is easy and hassle-free, and it all happens right in this chat."
 )
@@ -282,7 +282,7 @@ def default_data():
                      "gift_rules": [{"who": "new", "min": 0, "gift": "צמח מיני במתנה 🌱"}], "referral_amount": 50, "panel_pw": None,
                      "quick": DEFAULT_QUICK,
                      "welcome_promo": "",
-                     "ad_title": "🌿 הבית של הדרדסים — מה יש היום", "ad_footer": "🚚 משלוחים עד הבית"},
+                     "ad_title": "🌿 הבוס הגדול — מה יש היום", "ad_footer": "🚚 משלוחים עד הבית"},
         "chats": {},
         "reviews": [],
         "targets": {},
@@ -313,6 +313,9 @@ def normalize(d):
         if not any(x.get("id") == "reviews" for x in d["menu"]):
             d["menu"].append({"id": "reviews", "kind": "reviews", "title": "⭐ ביקורות"})
         st0["reviews_menu_added"] = True
+    old_name = "הבית של " + "הדרדסים"     # השם הקודם של העסק, אם נשמר במודעה
+    if old_name in (st0.get("ad_title") or ""):
+        st0["ad_title"] = st0["ad_title"].replace(old_name, "הבוס הגדול")
     for k, v in base["settings"].items():
         d["settings"].setdefault(k, v)
     for k, v in base["meta"].items():
@@ -377,10 +380,11 @@ def load_data():
 
 def write_local_file():
     try:
-        tmp = DATA_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(DATA, f, ensure_ascii=False)
-        os.replace(tmp, DATA_FILE)
+        with LOCK:
+            tmp = DATA_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(DATA, f, ensure_ascii=False)
+            os.replace(tmp, DATA_FILE)
     except Exception as e:
         print("שגיאה בשמירת הנתונים:", e)
 
@@ -754,6 +758,8 @@ def send_step_prompt(u):
 
 @bot.message_handler(commands=["start"])
 def cmd_start(m):
+    if m.chat.type != "private":
+        return
     chat_id = m.chat.id
     parts = (m.text or "").split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
@@ -858,15 +864,19 @@ def customer_registration(m, u):
         if not file_id:
             safe_send(uid, L(uid, "צריך לשלוח תמונה 📸 (לא טקסט).", "Please send a photo 📸 (not text)."), reply_markup=lang_kb(uid))
             return True
+        with LOCK:                       # שתי תמונות שנשלחות יחד מטופלות אחת אחרי השנייה
+            st = u["status"]
+            if st == "id":
+                u["id_photo"] = file_id
+                u["status"] = "selfie"
+                save_data()
+            elif st == "selfie":
+                u["selfie"] = file_id
+                u["status"] = "pending"
+                save_data()
         if st == "id":
-            u["id_photo"] = file_id
-            u["status"] = "selfie"
-            save_data()
             send_step_prompt(u)
-        else:
-            u["selfie"] = file_id
-            u["status"] = "pending"
-            save_data()
+        elif st == "selfie":
             safe_send(uid, L(uid, SENT_FOR_REVIEW, SENT_FOR_REVIEW_EN))
             notify_admin_verification(u)
         return True
@@ -880,6 +890,9 @@ def customer_registration(m, u):
             safe_send(uid, L(uid, "אפשר לכתוב כאן בטקסט 🙂", "Please type your answer as text 🙂"))
             return True
         text = m.text.strip()
+        if text.startswith("/"):
+            send_step_prompt(u)
+            return True
         if st == "name":
             u["name"] = text
             u["status"] = "address"
@@ -937,15 +950,19 @@ def remember_ver_msg(u, sent):
 
 def notify_admin_verification(u):
     uname = f"\n@{u['username']}" if u.get("username") else ""
+    missing = False
     try:
         remember_ver_msg(u, bot.send_photo(ADMIN_CHAT_ID, u["id_photo"], caption=f"🪪 תעודת זהות — {user_name(u)}\n🆔 {u['id']}"))
     except Exception as e:
+        missing = True
         print("שליחת תעודה למנהל נכשלה:", e)
     cap = f"🤳 סלפי — {user_name(u)}{uname}\n🆔 {u['id']}"
 
     def mk(w):
         mk_ = types.InlineKeyboardMarkup()
         mk_.row(btn("✅ אשר", f"ver_ok_{u['id']}"), btn("❌ דחה", f"ver_no_{u['id']}"))
+        if missing:
+            mk_.row(btn("📸 בקש תמונות מחדש", f"ver_re_{u['id']}"))
         mk_.row(*chat_row(u, w))
         return mk_
 
@@ -956,6 +973,16 @@ def notify_admin_verification(u):
             break
         except Exception as e:
             print("שליחת סלפי נכשלה:", e)
+    if not sent:
+        missing = True
+    if missing:                          # למשל תמונות שנשלחו לבוט קודם: עדיין חייבים כפתורי החלטה
+        sent_txt = send_with_fallback(
+            ADMIN_CHAT_ID,
+            f"⏳ {user_name(u)} מחכה לאישור שלך{uname}\n🆔 {u['id']}\n\n"
+            "⚠️ לא הצלחתי להציג את כל תמונות האימות (קורה אחרי מעבר לבוט חדש). אפשר לבקש ממנו לשלוח שוב.", mk)
+        remember_ver_msg(u, sent_txt)
+        if sent_txt:
+            admin_reply_map[sent_txt.message_id] = u["id"]
     if sent:
         remember_ver_msg(u, sent)
         admin_reply_map[sent.message_id] = u["id"]
@@ -1243,9 +1270,9 @@ def place_order(u, note=""):
                 p["stock"] = max(0, p["stock"] - it["qty"])
                 if p["stock"] <= low:
                     alerts.append((p["name"], p["stock"]))
+        carts[uid] = {}                  # בתוך הנעילה: לחיצה כפולה לא יוצרת שתי הזמנות
+        drafts.pop(uid, None)
         save_data()
-    carts[uid] = {}
-    drafts.pop(uid, None)
     for name, st in alerts:
         safe_send(ADMIN_CHAT_ID, f"⚠️ מלאי נמוך: <b>{esc(name)}</b> — נותרו {st}", parse_mode="HTML")
     return o, []
@@ -2248,9 +2275,15 @@ def cust_markup(u, with_url):
 # =====================================================================
 #  צד מנהל: מוצרים, שליחים, תפריט
 # =====================================================================
+PROD_PAGE = 8     # טלגרם מגביל ל-100 כפתורים בהודעה
+
+
 def admin_products_markup():
     m = types.InlineKeyboardMarkup()
-    for pid, p in DATA["products"].items():
+    prods = list(DATA["products"].items())
+    pages = max(1, (len(prods) + PROD_PAGE - 1) // PROD_PAGE)
+    page = admin_state["prod_page"] = max(0, min(admin_state.get("prod_page", 0), pages - 1))
+    for pid, p in prods[page * PROD_PAGE:(page + 1) * PROD_PAGE]:
         stock = "∞" if p.get("stock") is None else p["stock"]
         star = "⭐ " if p.get("featured") else ""
         m.add(btn(f"{star}{p['name']} — {price_label(p)} • מלאי {stock}", "noop"))
@@ -2261,6 +2294,9 @@ def admin_products_markup():
         m.row(btn("☆ נבחר" if not p.get("featured") else "⭐ הסר", f"pfeat_{pid}"))
         m.row(btn("❌ כבה מבצע" if p.get("on_deal") else "🔥 מבצע", f"dealoff_{pid}" if p.get("on_deal") else f"dealon_{pid}"),
               btn("🗑️ מחק", f"pdel_{pid}"))
+    if pages > 1:
+        m.row(btn("➡️ הקודם", f"ppage_{(page - 1) % pages}"), btn(f"עמוד {page + 1}/{pages}", "noop"),
+              btn("הבא ⬅️", f"ppage_{(page + 1) % pages}"))
     m.add(btn("➕ הוסף מוצר", "addproduct"))
     return m
 
@@ -2528,6 +2564,7 @@ def handle_admin_state(m):
                 DATA["products"][pid]["price_text"] = tmp["price_text"]
             save_data()
         admin_state["state"] = None
+        admin_state["prod_page"] = len(DATA["products"])      # קפיצה לעמוד האחרון, שם המוצר החדש
         safe_send(cid, f"✅ המוצר {tmp['name']} נוסף. אפשר להוסיף לו עכשיו תמונה, תיאור ומלאי:",
                   reply_markup=admin_products_markup())
     elif st == "cr_name":
@@ -2641,7 +2678,10 @@ def route_admin(m):
 
     is_cmd = text.startswith("/") or text in ADMIN_BUTTONS
 
-    if admin_state["state"] and not is_cmd and m.content_type == "text":
+    if is_cmd:
+        admin_state["state"] = None      # מעבר למסך אחר מבטל פעולה שהתחילה ולא הסתיימה
+
+    if admin_state["state"] and m.content_type == "text":
         handle_admin_state(m)
         return
 
@@ -3250,6 +3290,18 @@ def on_callback(call):
             answer(call, "💾 הגיבוי עודכן ✅" if ok else "הגיבוי נכשל", not ok)
             return
 
+        if data.startswith("ver_re_"):
+            u = get_user(data[7:])
+            if not u or u["status"] != "pending":
+                answer(call, "הבקשה הזו כבר טופלה", True)
+                return
+            u["status"] = "id"
+            clear_verification_photos(u, mid)
+            answer(call, "ביקשתי תמונות מחדש 📸")
+            safe_send(u["id"], L(u["id"], "📸 צריך לשלוח שוב את תמונות האימות.", "📸 Please send your verification photos again."))
+            send_step_prompt(u)
+            safe_send(chat_id, f"📸 ביקשתי מ-{user_name(u)} לשלוח שוב את התמונות. כשישלח, תקבל כאן כפתור אישור.")
+            return
         if data.startswith("ver_ok_") or data.startswith("ver_no_"):
             uid = data.split("_", 2)[2]
             u = get_user(uid)
@@ -3347,6 +3399,7 @@ def on_callback(call):
             uid = int(data[5:])
             u = get_user(uid)
             admin_state["chat_with"] = uid
+            admin_state["state"] = None
             answer(call, "מצב צ'אט פעיל")
             safe_send(chat_id, f"💬 מצב צ'אט עם {user_name(u) if u else uid} פעיל.\n"
                                "כל הודעה שתכתוב עכשיו תישלח אליו. /end לסיום.")
@@ -3442,6 +3495,14 @@ def on_callback(call):
             return
 
         # מוצרים
+        if data.startswith("ppage_"):
+            admin_state["prod_page"] = int(data[6:])
+            answer(call)
+            try:
+                bot.edit_message_reply_markup(chat_id, mid, reply_markup=admin_products_markup())
+            except Exception as e:
+                print("מעבר עמוד נכשל:", e)
+            return
         if data.startswith(("editname_", "editprice_", "dealon_", "pstock_", "pdesc_", "pphoto_", "pvideo_")):
             kind, pid = data.split("_", 1)
             if pid not in DATA["products"]:
@@ -4152,7 +4213,7 @@ input:focus,textarea:focus{border-color:var(--lime);box-shadow:0 0 0 3px #c6ff00
 <body>
 <div id="login" class="screen hidden">
   <div class="card">
-    <h2>🔥 הבית של הדרדסים</h2>
+    <h2>🔥 הבוס הגדול</h2>
     <div style="color:#667781;font-size:14px">כניסה למנהל</div>
     <input id="pw" type="password" placeholder="סיסמה" autocomplete="current-password">
     <button class="btn" id="lbtn">כניסה</button>
