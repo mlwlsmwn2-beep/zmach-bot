@@ -2213,7 +2213,7 @@ def bot_username():
         try:
             BOT_USERNAME = bot.get_me().username
         except Exception:
-            BOT_USERNAME = "ZmachAmiti_bot"
+            BOT_USERNAME = "BossControlILBot"
     return BOT_USERNAME
 
 
